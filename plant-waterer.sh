@@ -71,7 +71,17 @@ SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
   if [ -n "${3:-}" ]; then user_lines="$user_lines
-SupplementaryGroups=$3"; fi
+SupplementaryGroups=$3
+UMask=0077
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native"; fi
   cat > "/opt/pi-library/$id.py"
   cat > "/etc/systemd/system/pi-$id.service" <<UNIT
 [Unit]

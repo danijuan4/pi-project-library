@@ -71,7 +71,17 @@ SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
   if [ -n "${3:-}" ]; then user_lines="$user_lines
-SupplementaryGroups=$3"; fi
+SupplementaryGroups=$3
+UMask=0077
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native"; fi
   cat > "/opt/pi-library/$id.py"
   cat > "/etc/systemd/system/pi-$id.service" <<UNIT
 [Unit]
@@ -208,6 +218,7 @@ dir="${UPDATE_DIR:-/run/pi-library-update}"
 log="$dir/log"
 
 exec 9>> "$dir/lock"
+chmod 600 "$dir/lock"
 flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
 
 state() { echo "$1" > "$dir/state.new" && mv "$dir/state.new" "$dir/state"; }
@@ -245,6 +256,7 @@ UPDATE
 # answers whoever asked with "ok" or the reason it will not.
 set -uo pipefail
 exec 9>> "${UPDATE_DIR:-/run/pi-library-update}/lock"
+chmod 600 "${UPDATE_DIR:-/run/pi-library-update}/lock"
 flock -n 9 || { echo "An update is running. Reboot when it has finished."; exit 0; }
 # apt and dpkg hold this lock, so it also covers updates started somewhere else.
 python3 -c 'import fcntl; fcntl.lockf(open("/var/lib/dpkg/lock-frontend", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null ||
@@ -270,10 +282,13 @@ run_installer() { bash "$1" < /dev/null 9>&-; }
 
 # Whether the program answers with real readings, not only whether it has started.
 healthy() {
-  local port try
+  local port password answer
   port=$(sed -n 's/^PORT=//p' "/etc/pi-library/$id.env")
-  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if curl -fs --noproxy '*' --max-time 5 "http://localhost:$port/state" | grep -q '"system"'; then return 0; fi
+  password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env")
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    # The password goes in through a pipe, because other programs can see the command itself.
+    answer=$(printf 'user = "pi:%s"\n' "$password" | curl -fs -K - --noproxy '*' --max-time 5 "http://localhost:$port/state")
+    if [[ "$answer" = *'"system": {'* ]]; then return 0; fi
     sleep "${UPDATE_WAIT:-2}"
   done
   return 1
@@ -290,6 +305,7 @@ kept_files() {
 main() {
   id="$1"
   exec 9>> "$dir/lock"
+  chmod 600 "$dir/lock"  # or any program here could hold it and block updates
   flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
   state running
   echo ok
@@ -363,18 +379,21 @@ fi
 
 say "Installing the control panel"
 need_pi_os
-add_packages python3-gpiozero python3-lgpio curl avahi-daemon
+add_packages python3-gpiozero python3-lgpio curl openssl avahi-daemon
 restart_needed=no
 enable_onewire || echo "Carrying on without DS18B20 temperature sensors. Everything else works."
 password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
 password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
-printf 'PASSWORD=%s\nPORT=8080\n' "$password" > "/etc/pi-library/$id.env"
+(umask 077; printf 'PASSWORD=%s\nPORT=8080\n' "$password" > "/etc/pi-library/$id.env")
 chmod 600 "/etc/pi-library/$id.env"
 
 install_updater
 install_service "Control panel" pins pi-library <<'PYTHON'
-import base64, glob, hashlib, hmac, json, os, re, shutil, signal, socket, sys, threading, time
+import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
+from urllib.parse import parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+os.umask(0o077)  # everything this program saves is for itself alone
 
 class Bad(Exception): """A mistake to explain to the person using the page."""
 
@@ -392,6 +411,7 @@ def num(value, low, high, what):
 def load(path, config):
     try:
         with open(path) as f: config.update(json.load(f))
+        os.chmod(path, 0o600)
     except FileNotFoundError: pass
 
 def save(path, config):
@@ -513,19 +533,112 @@ def system():
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 
+def certificate():
+    """This Pi's own certificate, made once. The key stays the same for good, so other Pis can recognize it."""
+    folder = os.environ.get("STATE_DIRECTORY", ".")
+    key, cert = os.path.join(folder, "tls.key"), os.path.join(folder, "tls.crt")
+    run = lambda *words: subprocess.run(["openssl", *words], check=True, capture_output=True, timeout=60)
+    if not os.path.exists(key):
+        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key + ".new"); os.replace(key + ".new", key)
+    if not os.path.exists(cert) or subprocess.run(["openssl", "x509", "-checkend", "5000000", "-noout", "-in", cert], capture_output=True).returncode:
+        host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "pi"
+        run("req", "-x509", "-new", "-key", key, "-sha256", "-days", "800", "-subj", f"/CN={host}.local", "-addext", f"subjectAltName=DNS:{host}.local,DNS:{host}",
+            "-addext", "extendedKeyUsage=serverAuth", "-out", cert + ".new"); os.replace(cert + ".new", cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+class Guesses:
+    """Ten wrong passwords from one address in five minutes, and it has to wait five minutes."""
+    def __init__(self): self.lock, self.wrong = threading.Lock(), {}
+    def recent(self, who): return [t for t in self.wrong.get(who, []) if time.monotonic() - t < 300]
+    def blocked(self, who):
+        with self.lock: return len(self.recent(who)) >= 10
+    def add(self, who):
+        with self.lock:
+            self.wrong[who] = self.recent(who) + [time.monotonic()]
+            for old in [w for w in self.wrong if not self.recent(w)]: del self.wrong[old]
+guesses = Guesses()
+
+def at_home(address):
+    """Only home networks and private VPNs, in case the router ever lets the internet through."""
+    ip = ipaddress.ip_address(address)
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10")
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    room = threading.BoundedSemaphore(64)
+    def verify_request(self, request, client): return at_home(client[0])
+    def process_request(self, request, client):
+        if self.room.acquire(blocking=False): super().process_request(request, client)
+        else: self.shutdown_request(request)
+    def process_request_thread(self, request, client):
+        try: super().process_request_thread(request, client)
+        finally: self.room.release()
+    def handle_error(self, request, client):
+        if not isinstance(sys.exc_info()[1], OSError): super().handle_error(request, client)
+
+LOCKED = b"""<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Locked</title><body style="margin:0;background:#1c0a12;color:#ffeaf0;font:24px/1.5 system-ui,sans-serif;padding:40px">
+<h1>This screen is locked</h1><p>Restart this Pi to unlock it. From another device, open this page with the Pi's own name and sign in.</p>"""
+PAGE_RULES = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
 class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version, timeout, taken = "Pi", "", 15, False
+
+    def setup(self):
+        # Encrypted and plain connections share one port. The first byte tells them apart.
+        self.request.settimeout(self.timeout)
+        self.encrypted = self.request.recv(1, socket.MSG_PEEK) == b"\x16"
+        if self.encrypted: self.request = self.server.tls.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def finish(self):
+        try: super().finish()
+        finally:
+            if self.encrypted: self.request.close()
+
+    def on_this_pi(self):
+        # Checking the name as well as the address stops a web page elsewhere from pretending to be this Pi.
+        return self.client_address[0] == "127.0.0.1" and self.headers.get("Host", "") == f"localhost:{self.server.server_port}"
+
+    def is_screen(self):
+        """The Pi's own screen has a pass that only its user can read, so other programs here can't use it."""
+        wanted = os.environ.get("SCREEN_TOKEN", "")
+        given = re.search(r"(?:^|; )screen=([0-9a-f]+)", self.headers.get("Cookie", ""))
+        return bool(wanted and given and self.on_this_pi() and hmac.compare_digest(given[1], wanted))
+
     def allowed(self):
-        # The Pi's own screen needs no password. Checking the name as well as the address
-        # stops a web page elsewhere from pretending to be it.
-        if self.client_address[0] == "127.0.0.1" and self.headers.get("Host", "") == f"localhost:{self.server.server_port}": return True
+        if self.is_screen(): return True
+        if self.on_this_pi():
+            if self.headers.get("Authorization") is None:
+                if self.command == "GET" and self.path == "/": self.reply(200, "text/html; charset=utf-8", LOCKED)
+                elif self.command == "GET" and self.path == "/state": self.json(200, {"system": None, "locked": True})
+                else: self.reply(403, "text/plain", b"Locked")
+                return False
+        elif not self.encrypted:  # a password is never accepted over an open connection
+            host = self.headers.get("Host", "")
+            if self.command == "GET" and self.path == "/" and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host): self.reply(302, "text/plain", b"Use https", {"Location": f"https://{host}/"})
+            else: self.reply(403, "text/plain", b"Use https")
+            return False
+        who = self.client_address[0]
+        if guesses.blocked(who):
+            self.reply(429, "text/plain", b"Too many wrong passwords. Try again in five minutes.", {"Retry-After": "300"})
+            return False
+        given = self.headers.get("Authorization")
         wanted = "Basic " + base64.b64encode(("pi:" + os.environ["PASSWORD"]).encode()).decode()
-        if hmac.compare_digest(self.headers.get("Authorization", "").encode(), wanted.encode()): return True
+        if given and hmac.compare_digest(given.encode(), wanted.encode()): return True
+        if given: guesses.add(who)
         self.reply(401, "text/plain", b"Password needed", {"WWW-Authenticate": 'Basic realm="Pi"'})
         return False
 
     def reply(self, code, kind, body, extra={}):
+        # Closing with part of a request unread can cut off the answer.
+        if self.command == "POST" and not self.taken and self.headers.get("Content-Length", "0") != "0": self.rfile.read1(10000)
+        self.taken = False
         self.send_response(code)
-        for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store", **extra}.items(): self.send_header(k, v)
+        for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                     "Referrer-Policy": "no-referrer", "Content-Security-Policy": PAGE_RULES, **extra}.items(): self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -534,20 +647,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed(): return
         if self.path == "/": self.reply(200, "text/html; charset=utf-8", self.server.page.encode())
-        elif self.path == "/state":
-            self.json(200, self.server.state())
+        elif self.path == "/state": self.json(200, self.server.state())
         else: self.reply(404, "text/plain", b"Not found")
 
+    def body(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= size <= 10000: raise Bad("That request is too large.")
+        self.taken = True
+        return self.rfile.read(size)
+
+    def unlock(self):
+        """The screen's own starter hands in its pass here, and gets it back as a cookie."""
+        try: given = parse_qs(self.body().decode())["token"][0]
+        except (Bad, ValueError, KeyError): given = ""
+        wanted = os.environ.get("SCREEN_TOKEN", "")
+        if not (wanted and self.on_this_pi() and hmac.compare_digest(given.encode(), wanted.encode())): return self.reply(403, "text/plain", b"Forbidden")
+        self.reply(303, "text/plain", b"", {"Location": "/", "Set-Cookie": f"screen={wanted}; HttpOnly; SameSite=Lax; Path=/"})
+
     def do_POST(self):
+        if self.path == "/screen": return self.unlock()
         if not self.allowed(): return
         # Other websites cannot send this header, so they cannot flip switches through your browser.
         if self.headers.get("X-Panel") != "1": return self.reply(403, "text/plain", b"Forbidden")
-        action = self.server.actions.get(self.path.lstrip("/"))
+        name = self.path.lstrip("/")
+        action = self.server.actions.get(name)
         if not action: return self.reply(404, "text/plain", b"Not found")
+        if name in self.server.only_here and not self.is_screen(): return self.reply(403, "text/plain", b"Only on the Pi itself")
         try:
-            size = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= size <= 10000: raise Bad("That request is too large.")
-            q = json.loads(self.rfile.read(size) or b"{}")
+            q = json.loads(self.body() or b"{}")
             if not isinstance(q, dict): raise ValueError
             action(q)
             self.json(200, self.server.state())
@@ -556,10 +683,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_): pass
 
-def serve(page, state, actions):
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
+def serve(page, state, actions, only_here=()):
+    server = Server(("0.0.0.0", int(os.environ["PORT"])), Handler)
     version = hashlib.sha256(page.encode()).hexdigest()[:12]  # an open page reloads itself when this changes
-    server.page, server.state, server.actions = page, lambda: {**state(), "version": version}, actions
+    server.page, server.state, server.actions, server.only_here = page, lambda: {**state(), "version": version}, actions, only_here
+    server.tls = certificate()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "control-panel"
@@ -849,12 +977,14 @@ cat <<DONE
 
 The control panel is running. Open it in Safari on your iPhone or iPad:
 
-  Address     http://$(hostname).local:8080
-  Or          http://$(hostname -I | awk '{print $1}'):8080
+  Address     https://$(hostname).local:8080
+  Or          https://$(hostname -I | awk '{print $1}'):8080
   Name        pi
   Password    $password
 
-Tip: in Safari, tap Share, then Add to Home Screen.
+The first time on each device, the browser warns about the certificate, because this Pi
+made its own. In Safari, tap Show Details, then visit this website. It should not ask
+again on that device. If it does for no reason you know of, do not sign in.
 DONE
 if [ "$restart_needed" = yes ]; then printf '\nTo use DS18B20 temperature sensors, restart the Pi once:  sudo reboot\n'; fi
 # End of control-panel

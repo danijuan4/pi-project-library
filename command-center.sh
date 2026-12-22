@@ -59,7 +59,17 @@ SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
   if [ -n "${3:-}" ]; then user_lines="$user_lines
-SupplementaryGroups=$3"; fi
+SupplementaryGroups=$3
+UMask=0077
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native"; fi
   cat > "/opt/pi-library/$id.py"
   cat > "/etc/systemd/system/pi-$id.service" <<UNIT
 [Unit]
@@ -156,6 +166,7 @@ dir="${UPDATE_DIR:-/run/pi-library-update}"
 log="$dir/log"
 
 exec 9>> "$dir/lock"
+chmod 600 "$dir/lock"
 flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
 
 state() { echo "$1" > "$dir/state.new" && mv "$dir/state.new" "$dir/state"; }
@@ -193,6 +204,7 @@ UPDATE
 # answers whoever asked with "ok" or the reason it will not.
 set -uo pipefail
 exec 9>> "${UPDATE_DIR:-/run/pi-library-update}/lock"
+chmod 600 "${UPDATE_DIR:-/run/pi-library-update}/lock"
 flock -n 9 || { echo "An update is running. Reboot when it has finished."; exit 0; }
 # apt and dpkg hold this lock, so it also covers updates started somewhere else.
 python3 -c 'import fcntl; fcntl.lockf(open("/var/lib/dpkg/lock-frontend", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null ||
@@ -218,10 +230,13 @@ run_installer() { bash "$1" < /dev/null 9>&-; }
 
 # Whether the program answers with real readings, not only whether it has started.
 healthy() {
-  local port try
+  local port password answer
   port=$(sed -n 's/^PORT=//p' "/etc/pi-library/$id.env")
-  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if curl -fs --noproxy '*' --max-time 5 "http://localhost:$port/state" | grep -q '"system"'; then return 0; fi
+  password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env")
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    # The password goes in through a pipe, because other programs can see the command itself.
+    answer=$(printf 'user = "pi:%s"\n' "$password" | curl -fs -K - --noproxy '*' --max-time 5 "http://localhost:$port/state")
+    if [[ "$answer" = *'"system": {'* ]]; then return 0; fi
     sleep "${UPDATE_WAIT:-2}"
   done
   return 1
@@ -238,6 +253,7 @@ kept_files() {
 main() {
   id="$1"
   exec 9>> "$dir/lock"
+  chmod 600 "$dir/lock"  # or any program here could hold it and block updates
   flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
   state running
   echo ok
@@ -306,13 +322,15 @@ owner="${SUDO_USER:-root}"
 home=$(getent passwd "$owner" | cut -d: -f6)
 autostart="$home/.config/labwc/autostart"
 opener=/usr/local/bin/pi-command-center
+keys=/usr/local/bin/pi-ecoflow
 as_owner() { sudo -u "$owner" -H "$@"; }
 
 if [ "${1:-}" = --uninstall ]; then
   say "Removing it, with its list of Pis"
   remove_service
   remove_updater
-  rm -f "$opener"
+  rm -f "$opener" "$keys"
+  as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
   say "Removed. The normal desktop is back after the next restart. The control panels on your other Pis are unchanged."
@@ -321,17 +339,22 @@ fi
 
 say "Installing the command center"
 need_pi_os
-add_packages python3 curl avahi-daemon
+add_packages python3 curl openssl avahi-daemon
 password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
 password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
-printf 'PASSWORD=%s\nPORT=8081\n' "$password" > "/etc/pi-library/$id.env"
+token=$(sed -n 's/^SCREEN_TOKEN=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
+token="${token:-$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')}"
+(umask 077; printf 'PASSWORD=%s\nPORT=8081\nSCREEN_TOKEN=%s\n' "$password" "$token" > "/etc/pi-library/$id.env")
 chmod 600 "/etc/pi-library/$id.env"
 echo "$owner" > "/etc/pi-library/$id.owner"  # updates from the screen need it
 
 install_updater
 install_service "Command center" no-pins pi-library <<'PYTHON'
-import base64, glob, hashlib, hmac, json, os, re, shutil, signal, socket, sys, threading, time
+import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
+from urllib.parse import parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+os.umask(0o077)  # everything this program saves is for itself alone
 
 class Bad(Exception): """A mistake to explain to the person using the page."""
 
@@ -349,6 +372,7 @@ def num(value, low, high, what):
 def load(path, config):
     try:
         with open(path) as f: config.update(json.load(f))
+        os.chmod(path, 0o600)
     except FileNotFoundError: pass
 
 def save(path, config):
@@ -470,19 +494,112 @@ def system():
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 
+def certificate():
+    """This Pi's own certificate, made once. The key stays the same for good, so other Pis can recognize it."""
+    folder = os.environ.get("STATE_DIRECTORY", ".")
+    key, cert = os.path.join(folder, "tls.key"), os.path.join(folder, "tls.crt")
+    run = lambda *words: subprocess.run(["openssl", *words], check=True, capture_output=True, timeout=60)
+    if not os.path.exists(key):
+        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key + ".new"); os.replace(key + ".new", key)
+    if not os.path.exists(cert) or subprocess.run(["openssl", "x509", "-checkend", "5000000", "-noout", "-in", cert], capture_output=True).returncode:
+        host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "pi"
+        run("req", "-x509", "-new", "-key", key, "-sha256", "-days", "800", "-subj", f"/CN={host}.local", "-addext", f"subjectAltName=DNS:{host}.local,DNS:{host}",
+            "-addext", "extendedKeyUsage=serverAuth", "-out", cert + ".new"); os.replace(cert + ".new", cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+class Guesses:
+    """Ten wrong passwords from one address in five minutes, and it has to wait five minutes."""
+    def __init__(self): self.lock, self.wrong = threading.Lock(), {}
+    def recent(self, who): return [t for t in self.wrong.get(who, []) if time.monotonic() - t < 300]
+    def blocked(self, who):
+        with self.lock: return len(self.recent(who)) >= 10
+    def add(self, who):
+        with self.lock:
+            self.wrong[who] = self.recent(who) + [time.monotonic()]
+            for old in [w for w in self.wrong if not self.recent(w)]: del self.wrong[old]
+guesses = Guesses()
+
+def at_home(address):
+    """Only home networks and private VPNs, in case the router ever lets the internet through."""
+    ip = ipaddress.ip_address(address)
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10")
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    room = threading.BoundedSemaphore(64)
+    def verify_request(self, request, client): return at_home(client[0])
+    def process_request(self, request, client):
+        if self.room.acquire(blocking=False): super().process_request(request, client)
+        else: self.shutdown_request(request)
+    def process_request_thread(self, request, client):
+        try: super().process_request_thread(request, client)
+        finally: self.room.release()
+    def handle_error(self, request, client):
+        if not isinstance(sys.exc_info()[1], OSError): super().handle_error(request, client)
+
+LOCKED = b"""<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Locked</title><body style="margin:0;background:#1c0a12;color:#ffeaf0;font:24px/1.5 system-ui,sans-serif;padding:40px">
+<h1>This screen is locked</h1><p>Restart this Pi to unlock it. From another device, open this page with the Pi's own name and sign in.</p>"""
+PAGE_RULES = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
 class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version, timeout, taken = "Pi", "", 15, False
+
+    def setup(self):
+        # Encrypted and plain connections share one port. The first byte tells them apart.
+        self.request.settimeout(self.timeout)
+        self.encrypted = self.request.recv(1, socket.MSG_PEEK) == b"\x16"
+        if self.encrypted: self.request = self.server.tls.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def finish(self):
+        try: super().finish()
+        finally:
+            if self.encrypted: self.request.close()
+
+    def on_this_pi(self):
+        # Checking the name as well as the address stops a web page elsewhere from pretending to be this Pi.
+        return self.client_address[0] == "127.0.0.1" and self.headers.get("Host", "") == f"localhost:{self.server.server_port}"
+
+    def is_screen(self):
+        """The Pi's own screen has a pass that only its user can read, so other programs here can't use it."""
+        wanted = os.environ.get("SCREEN_TOKEN", "")
+        given = re.search(r"(?:^|; )screen=([0-9a-f]+)", self.headers.get("Cookie", ""))
+        return bool(wanted and given and self.on_this_pi() and hmac.compare_digest(given[1], wanted))
+
     def allowed(self):
-        # The Pi's own screen needs no password. Checking the name as well as the address
-        # stops a web page elsewhere from pretending to be it.
-        if self.client_address[0] == "127.0.0.1" and self.headers.get("Host", "") == f"localhost:{self.server.server_port}": return True
+        if self.is_screen(): return True
+        if self.on_this_pi():
+            if self.headers.get("Authorization") is None:
+                if self.command == "GET" and self.path == "/": self.reply(200, "text/html; charset=utf-8", LOCKED)
+                elif self.command == "GET" and self.path == "/state": self.json(200, {"system": None, "locked": True})
+                else: self.reply(403, "text/plain", b"Locked")
+                return False
+        elif not self.encrypted:  # a password is never accepted over an open connection
+            host = self.headers.get("Host", "")
+            if self.command == "GET" and self.path == "/" and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host): self.reply(302, "text/plain", b"Use https", {"Location": f"https://{host}/"})
+            else: self.reply(403, "text/plain", b"Use https")
+            return False
+        who = self.client_address[0]
+        if guesses.blocked(who):
+            self.reply(429, "text/plain", b"Too many wrong passwords. Try again in five minutes.", {"Retry-After": "300"})
+            return False
+        given = self.headers.get("Authorization")
         wanted = "Basic " + base64.b64encode(("pi:" + os.environ["PASSWORD"]).encode()).decode()
-        if hmac.compare_digest(self.headers.get("Authorization", "").encode(), wanted.encode()): return True
+        if given and hmac.compare_digest(given.encode(), wanted.encode()): return True
+        if given: guesses.add(who)
         self.reply(401, "text/plain", b"Password needed", {"WWW-Authenticate": 'Basic realm="Pi"'})
         return False
 
     def reply(self, code, kind, body, extra={}):
+        # Closing with part of a request unread can cut off the answer.
+        if self.command == "POST" and not self.taken and self.headers.get("Content-Length", "0") != "0": self.rfile.read1(10000)
+        self.taken = False
         self.send_response(code)
-        for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store", **extra}.items(): self.send_header(k, v)
+        for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                     "Referrer-Policy": "no-referrer", "Content-Security-Policy": PAGE_RULES, **extra}.items(): self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -491,20 +608,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed(): return
         if self.path == "/": self.reply(200, "text/html; charset=utf-8", self.server.page.encode())
-        elif self.path == "/state":
-            self.json(200, self.server.state())
+        elif self.path == "/state": self.json(200, self.server.state())
         else: self.reply(404, "text/plain", b"Not found")
 
+    def body(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= size <= 10000: raise Bad("That request is too large.")
+        self.taken = True
+        return self.rfile.read(size)
+
+    def unlock(self):
+        """The screen's own starter hands in its pass here, and gets it back as a cookie."""
+        try: given = parse_qs(self.body().decode())["token"][0]
+        except (Bad, ValueError, KeyError): given = ""
+        wanted = os.environ.get("SCREEN_TOKEN", "")
+        if not (wanted and self.on_this_pi() and hmac.compare_digest(given.encode(), wanted.encode())): return self.reply(403, "text/plain", b"Forbidden")
+        self.reply(303, "text/plain", b"", {"Location": "/", "Set-Cookie": f"screen={wanted}; HttpOnly; SameSite=Lax; Path=/"})
+
     def do_POST(self):
+        if self.path == "/screen": return self.unlock()
         if not self.allowed(): return
         # Other websites cannot send this header, so they cannot flip switches through your browser.
         if self.headers.get("X-Panel") != "1": return self.reply(403, "text/plain", b"Forbidden")
-        action = self.server.actions.get(self.path.lstrip("/"))
+        name = self.path.lstrip("/")
+        action = self.server.actions.get(name)
         if not action: return self.reply(404, "text/plain", b"Not found")
+        if name in self.server.only_here and not self.is_screen(): return self.reply(403, "text/plain", b"Only on the Pi itself")
         try:
-            size = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= size <= 10000: raise Bad("That request is too large.")
-            q = json.loads(self.rfile.read(size) or b"{}")
+            q = json.loads(self.body() or b"{}")
             if not isinstance(q, dict): raise ValueError
             action(q)
             self.json(200, self.server.state())
@@ -513,14 +644,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_): pass
 
-def serve(page, state, actions):
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
+def serve(page, state, actions, only_here=()):
+    server = Server(("0.0.0.0", int(os.environ["PORT"])), Handler)
     version = hashlib.sha256(page.encode()).hexdigest()[:12]  # an open page reloads itself when this changes
-    server.page, server.state, server.actions = page, lambda: {**state(), "version": version}, actions
+    server.page, server.state, server.actions, server.only_here = page, lambda: {**state(), "version": version}, actions, only_here
+    server.tls = certificate()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center"
-import urllib.error, urllib.request
+import http.client, secrets, urllib.error, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
@@ -530,20 +662,57 @@ updating = {}  # Pi id -> when its control panel was last seen updating itself
 running = set()  # Pi ids with an update going on
 seen = {}  # Pi id -> {"state": its panel's last answer, "error": ...}
 
+open_pis = {}  # address -> when it was last found to have no encryption yet
+known_keys = {}  # certificate -> its public key, both as fingerprints
+no_check = ssl.create_default_context(); no_check.check_hostname = False; no_check.verify_mode = ssl.CERT_NONE  # its key is checked instead
+
+def key_of(certificate):
+    """The fingerprint of the public key inside a certificate."""
+    name = hashlib.sha256(certificate).hexdigest()
+    if name not in known_keys:
+        done = subprocess.run(["openssl", "x509", "-inform", "DER", "-pubkey", "-noout"], input=certificate, capture_output=True, timeout=20)
+        if done.returncode or not done.stdout: raise Bad("That Pi's certificate could not be read.")
+        known_keys[name] = hashlib.sha256(done.stdout).hexdigest()
+    return known_keys[name]
+
+def connect(pi):
+    """An encrypted connection to another Pi. Its key is remembered the first time, and has to be the same from then on."""
+    host, port = pi["address"].rsplit(":", 1)
+    plain = http.client.HTTPConnection(host, int(port), timeout=5)
+    if not pi.get("key") and time.monotonic() - open_pis.get(pi["address"], -1e9) < 60: return plain, None
+    line = http.client.HTTPSConnection(host, int(port), timeout=5, context=no_check)
+    try: line.connect()
+    except (ssl.SSLError, ConnectionResetError, TimeoutError):  # an old panel may also just wait
+        # Only a control panel from before encryption, and never one that has used it.
+        if pi.get("key") and not isinstance(sys.exc_info()[1], ssl.SSLError): raise  # it may just be off
+        if pi.get("key"): raise Bad("This Pi stopped using encryption, so its password was not sent. Remove it and add it again if you reinstalled it.")
+        open_pis[pi["address"]] = time.monotonic()
+        return plain, None
+    key = key_of(line.sock.getpeercert(True))
+    if pi.get("key", key) != key:
+        line.close()
+        raise Bad("This does not look like the same Pi as before, so its password was not sent. If you reinstalled it, remove it and add it again.")
+    return line, key
+
 def ask(pi, path, body=None):
     """Talk to the control panel on another Pi."""
     login = base64.b64encode(("pi:" + pi["password"]).encode()).decode()
-    request = urllib.request.Request(f"http://{pi['address']}/{path}", None if body is None else json.dumps(body).encode(),
-                                     {"Authorization": "Basic " + login, "X-Panel": "1"})
     try:
-        with urllib.request.urlopen(request, timeout=5) as answer: value = json.loads(answer.read(1000000))
-    except urllib.error.HTTPError as error:
-        if error.code == 404: raise Bad("Install Control panel again on that Pi to use this.")
-        if error.code == 401: raise Bad("The password is not right.")
-        try: raise Bad(str(json.loads(error.read(10000))["error"]))
-        except (ValueError, KeyError, TypeError): raise Bad(f"Unexpected answer ({error.code}).")
-    except (OSError, ValueError): raise Bad("Not answering. Is it on, with the control panel installed?")
-    if not isinstance(value, dict) or "devices" not in value or "system" not in value: raise Bad("That is not a control panel, or it needs updating.")
+        line, key = connect(pi)
+        try:
+            line.request("GET" if body is None else "POST", "/" + path, None if body is None else json.dumps(body), {"Authorization": "Basic " + login, "X-Panel": "1"})
+            answer = line.getresponse(); code, raw = answer.status, answer.read(1000000)
+        finally: line.close()
+        if key is None and code == 403: open_pis.pop(pi["address"], None)  # updated since, so use encryption next time
+        if code == 404: raise Bad("Install Control panel again on that Pi to use this.")
+        if code == 401: raise Bad("The password is not right.")
+        if code == 429: raise Bad("Too many wrong passwords. Try again in five minutes.")
+        value = json.loads(raw) if code in (200, 400) else None
+    except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError): raise Bad("Not answering. Is it on, with the control panel installed?")
+    if code == 400 and isinstance(value, dict) and "error" in value: raise Bad(str(value["error"]))
+    if code != 200: raise Bad(f"Unexpected answer ({code}).")
+    if not isinstance(value, dict) or "devices" not in value or not isinstance(value.get("system"), dict): raise Bad("That is not a control panel, or it needs updating.")
+    if key and not pi.get("key"): pi["key"] = key; pi["new_key"] = True
     return value
 
 def remember(pi_id, system):
@@ -588,7 +757,8 @@ def look(pi):
             seen[pi["id"]] = result
             if result["state"] and (result["state"]["system"].get("app") or {}).get("state") == "running": updating[pi["id"]] = time.monotonic()
             elif result["state"]: updating.pop(pi["id"], None)
-            if result["state"] and use_machine_name(pi, result["state"]["system"]):
+            changed = pi.pop("new_key", False)
+            if result["state"] and use_machine_name(pi, result["state"]["system"]) or changed:
                 try: save(SAVE, config)
                 except OSError as error: print("could not save:", error, flush=True)
             if result["state"]: remember(pi["id"], result["state"]["system"])
@@ -599,15 +769,17 @@ def watch(pi):
         with lock:
             if pi not in config["pis"]: return
         look(pi)
-        time.sleep(2)
+        with lock: error = seen.get(pi["id"], {}).get("error") or ""
+        time.sleep(60 if error.startswith(("The password", "Too many")) else 2)  # guessing again would only lock this Pi out
 
 def add_pi(q):
-    address = str(q.get("address") or "").strip().lower().removeprefix("http://").rstrip("/")
+    address = str(q.get("address") or "").strip().lower().removeprefix("http://").removeprefix("https://").rstrip("/")
     if not re.fullmatch(r"[a-z0-9.-]+(:\d{1,5})?", address): raise Bad("Give the Pi's address, such as garage.local or 192.168.1.20.")
     if ":" not in address: address += ":8080"
     pi = {"name": text(q.get("name"), "Pi"), "address": address, "password": str(q.get("password") or "").strip()}
     answer = ask(pi, "state")
     use_machine_name(pi, answer["system"])
+    pi.pop("new_key", None)
     with lock:
         if any(p["address"] == address for p in config["pis"]): raise Bad("That Pi is already here.")
         pi["id"] = config["next"]; config["next"] += 1
@@ -655,6 +827,113 @@ def still_rebooting(pi_id, now):
     if back or waited > 300: del rebooting[pi_id]; return False
     return True
 
+# An EcoFlow power station, read through EcoFlow's developer service. This only ever reads.
+ECOFLOW_HOSTS = ["https://api.ecoflow.com", "https://api-a.ecoflow.com", "https://api-e.ecoflow.com"]  # global, US, Europe
+ECOFLOW_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "ecoflow.json")
+ECOFLOW_EVERY = 60  # seconds
+ecoflow_lock = threading.RLock()
+ecoflow = {}  # the keys, the host that accepts them, and which power station; never sent to the page
+ecoflow_seen = {"reading": None, "at": 0, "online": True, "error": None}
+
+class EcoFlowError(Exception):
+    def __init__(self, code, words): super().__init__(words); self.code = code
+
+def ecoflow_get(login, path, params={}):
+    """A signed request: HMAC-SHA256 over the sorted parameters, then the key, a random number and the time."""
+    query = "&".join(f"{k}={params[k]}" for k in sorted(params))
+    head = {"accessKey": login["access"], "nonce": str(secrets.randbelow(900000) + 100000), "timestamp": str(int(time.time() * 1000))}
+    signed = "&".join(([query] if query else []) + [f"{k}={v}" for k, v in head.items()])
+    head["sign"] = hmac.new(login["secret"].encode(), signed.encode(), hashlib.sha256).hexdigest()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{login['host']}/iot-open/sign/{path}" + ("?" + query if query else ""), headers=head), timeout=10) as answer:
+            value = json.loads(answer.read(2000000))
+    except urllib.error.HTTPError as error: raise EcoFlowError("http", f"EcoFlow's service answered with error {error.code}.")
+    except (OSError, ValueError): raise EcoFlowError("offline", "EcoFlow's service can't be reached. Check the internet connection.")
+    code = str(value.get("code")) if isinstance(value, dict) else "?"
+    if code == "0": return value.get("data")
+    if code == "1006": raise EcoFlowError(code, "EcoFlow is not sharing this power station's data with its developer service (error 1006).")
+    if code in ("8513", "8521"): raise EcoFlowError(code, f"EcoFlow did not accept the keys (error {code}). Check that both were copied in full.")
+    raise EcoFlowError(code, f"EcoFlow answered with error {code}: {str(value.get('message') if isinstance(value, dict) else '')[:100]}")
+
+def ecoflow_devices(login):
+    data = ecoflow_get(login, "device/list")
+    return [d for d in data if isinstance(d, dict) and d.get("sn")] if isinstance(data, list) else []
+
+def ecoflow_name(device): return str(device.get("deviceName") or device.get("productName") or "EcoFlow")[:40]
+
+def is_max_plus(device):
+    names = f"{device.get('productName')} {device.get('deviceName')}".lower().replace(" ", "")
+    return "delta3maxplus" in names or str(device["sn"]).upper().startswith("D3M")
+
+def set_ecoflow(q):
+    login = {"access": str(q.get("access") or "").strip(), "secret": str(q.get("secret") or "").strip()}
+    if not all(re.fullmatch(r"[!-~]{8,200}", v) for v in login.values()): raise Bad("Give both EcoFlow keys, copied in full.")
+    refused, others = None, []
+    for host in ECOFLOW_HOSTS:  # a key only works in the region it was made for
+        login["host"] = host
+        try: devices = ecoflow_devices(login)
+        except EcoFlowError as error:
+            if refused is None or error.code in ("8513", "8521"): refused = error
+            continue
+        station = next((d for d in devices if is_max_plus(d)), None)
+        if station: break
+        others += [ecoflow_name(d) for d in devices]; refused = refused if others else EcoFlowError("empty", "The keys work, but EcoFlow lists no devices for them. Use the same account as in the EcoFlow app.")
+    else:
+        raise Bad("There is no Delta 3 Max Plus on this EcoFlow account. It has: " + ", ".join(others[:5]) if others else str(refused))
+    login.update(sn=str(station["sn"]), name=ecoflow_name(station))
+    with ecoflow_lock:
+        save(ECOFLOW_SAVE, login); os.chmod(ECOFLOW_SAVE, 0o600)
+        ecoflow.clear(); ecoflow.update(login)
+        ecoflow_seen.update(reading=None, at=0, online=True, error=None)
+    look_at_ecoflow()
+
+def remove_ecoflow(_):
+    with ecoflow_lock:
+        ecoflow.clear()
+        if os.path.exists(ECOFLOW_SAVE): os.remove(ECOFLOW_SAVE)
+
+def ecoflow_reading(data):
+    """Field names and state numbers as EcoFlow gives them for the Delta 3 Max Plus."""
+    def get(key, low, high):
+        v = data.get(key)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
+    watts = lambda key: None if get(key, -20000, 20000) is None else round(abs(data[key]))
+    way = {0: "idle", 1: "discharging", 2: "charging"}.get(data.get("cmsChgDsgState"))
+    left = get({"charging": "cmsChgRemTime", "discharging": "cmsDsgRemTime"}.get(way, ""), 1, 60000)
+    solar = [w for w in (watts("powGetPv"), watts("powGetPv2")) if w is not None]
+    level = get("cmsBattSoc", 0, 100)
+    return {"battery": None if level is None else round(level), "way": way, "minutes": left, "in": watts("powInSumW"), "out": watts("powOutSumW"),
+            "wall": watts("powGetAcIn"), "solar": sum(solar) if solar else None}
+
+def look_at_ecoflow():
+    with ecoflow_lock: login = dict(ecoflow)
+    if not login: return
+    try:
+        # EcoFlow keeps repeating the last reading of a power station that is off, so check that first.
+        device = next((d for d in ecoflow_devices(login) if str(d["sn"]) == login["sn"]), None)
+        if not device: raise EcoFlowError("gone", "This power station is no longer on the EcoFlow account.")
+        data = ecoflow_get(login, "device/quota/all", {"sn": login["sn"]})
+        if not isinstance(data, dict) or "cmsBattSoc" not in data: raise EcoFlowError("empty", "EcoFlow has no readings for this power station yet.")
+        found = {"reading": ecoflow_reading(data), "at": time.time(), "online": str(device.get("online", 1)) == "1", "error": None}
+    except EcoFlowError as error: found = {"error": str(error)}
+    with ecoflow_lock:
+        if ecoflow.get("sn") == login["sn"]: ecoflow_seen.update(found)
+
+def watch_ecoflow():
+    while True:
+        try: look_at_ecoflow()
+        except Exception as error: print("ecoflow:", type(error).__name__, flush=True)
+        time.sleep(ECOFLOW_EVERY)
+
+def ecoflow_state():
+    with ecoflow_lock:
+        if not ecoflow: return None
+        seen = dict(ecoflow_seen)
+        fresh = time.time() - seen["at"] < 300  # an old reading would only mislead
+        return {"name": ecoflow["name"], "reading": seen["reading"] if fresh and seen["online"] else None,
+                "at": time.strftime("%H:%M", time.localtime(seen["at"])) if seen["at"] else None,
+                "problem": seen["error"] or (None if seen["online"] else "Off, or not connected to the internet.")}
+
 def state():
     own = system()
     remember(0, own)
@@ -664,8 +943,8 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
-        "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], **shown(p)} for p in config["pis"]]}
+    with lock: return {"ecoflow": ecoflow_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+        "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
 :root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d}
@@ -676,17 +955,18 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
-.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
+.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button></header><main><p id="msg" role="status"></p>
-<section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
-<div id="pis"></div></main><script>
+</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button></div></header><main><p id="msg" role="status"></p>
+<div id="view-pis" role="tabpanel" aria-labelledby="tab-pis"><section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
+<div id="pis"></div></div>
+<div id="view-power" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><script>
 "use strict";
-const $=i=>document.getElementById(i);let S,busy=false,shown="";
+const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
-async function call(path,body){busy=true;try{const r=await fetch("/"+path,body?{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify(body)}:{}),j=await r.json();if(!r.ok)throw Error(j.error);S=j;$("msg").textContent="";draw();return true}
- catch(e){$("msg").textContent=e instanceof TypeError?"The command center is not answering.":e.message;return false}finally{busy=false}}
+async function call(path,body){busy=true;try{const r=await fetch("/"+path,body?{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify(body)}:{}),j=await r.json();if(!r.ok)throw Error(j.error);S=j;if(path!="state"||offline)$("msg").textContent="";offline=false;draw();return true}
+ catch(e){offline=e instanceof TypeError;$("msg").textContent=offline?"The command center is not answering.":e.message;return false}finally{busy=false}}
 const temp=(c,u)=>c==null?"--":Math.round((u=="F"?c*9/5+32:c)*10)/10+"\u00b0"+u;
 const up=s=>s>=172800?Math.floor(s/86400)+" days":s>=7200?Math.floor(s/3600)+" hours":Math.floor(s/60)+" minutes";
 function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,value}),name=el("span",{textContent:d.name});
@@ -696,9 +976,10 @@ function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,va
 let armed={key:null,until:0};
 function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
  b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
-function updater(id,s){const up=s.update,own=!id||S.system.id&&s.id==S.system.id,apps=[[id,s.app]],out=[];if(id&&own)apps.push([0,S.system.app]);
+function updater(id,s){const p0=S.pis.find(p=>p.id==id),up=s.update,own=!id||S.system.id&&s.id==S.system.id,apps=[[id,s.app]],out=[];if(id&&own)apps.push([0,S.system.app]);
  const note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:t}));
  if(up?.text)note(up.text,up.state=="failed");if(up?.restart)note("Reboot to finish",true);for(const[,a]of apps)if(a?.text)note(a.text,a.state=="failed");
+ if(p0&&!p0.encrypted)note("Not encrypted yet. Update Control Panel on this Pi",true);
  if(up?.state=="running"||apps.some(([,a])=>a?.state=="running"))return out;
  if(id&&!("app"in s))note("Install Control panel again on this Pi to get all the buttons");
  const buttons=[];if(up)buttons.push(sureButton(id,"update","Update System","Tap Again To Update"));for(const[n,a]of apps)if(a)buttons.push(sureButton(n,"update-app","Update "+a.name.replace(/\b[a-z]/g,c=>c.toUpperCase()),"Tap Again To Update",id));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap Again To Reboot"));
@@ -718,11 +999,20 @@ function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>
   s.chip==null?el("span",{className:"stat",textContent:"Chip --"}):chipSteps(s.model)?reading("Chip",temp(s.chip,u),level(s.chip,chipSteps(s.model)),["Warm","Hot, Slowed","Too Hot"]):el("span",{className:"stat",textContent:"Chip "+temp(s.chip,u)}),
   use("Memory",s.memory),use("Busy",s.load),use("Storage",s.disk),el("span",{className:"stat",textContent:"On for "+up(s.up)})];
  if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...updater(id,s))}
-function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app]);if(key==shown)return;shown=key;const kids=[];let u="F";
+const lasts=m=>m>=2880?Math.round(m/1440)+" days":m>=60?Math.floor(m/60)+"h"+(m%60?" "+Math.round(m%60)+"m":""):Math.round(m)+" min";
+function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e.reading,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),w=v=>v==null?"--":v+" W";
+ const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+e.at})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]))];
+ if(r){const low=r.battery==null?0:r.battery<=10?3:r.battery<=20?1:0,way={charging:"Charging",discharging:"In use",idle:"Idle"}[r.way]||"";
+  out.push(el("div",{className:"grid three"},box("Battery",r.battery==null?"--":r.battery+"%",(low?(low==3?"Very Low. ":"Low. "):"")+way,r.battery==null?"":"lv lv"+low),box(r.way=="charging"?"Full in":"Time left",r.minutes?lasts(r.minutes):"--"),box("Power in",w(r.in)),box("Power out",w(r.out)),box("From the wall",w(r.wall)),box("From solar",w(r.solar))))}
+ out.push(el("div",{className:"acts",style:"margin:16px 4px"},sureButton(0,"remove-ecoflow","Remove EcoFlow Keys","Tap Again To Remove")));return out}
+function view(){const on=location.hash=="#power"?"power":"pis";for(const v of["pis","power"]){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden"}
+for(const v of["pis","power"])$("tab-"+v).onclick=()=>{location.hash=v;view()};
+onhashchange=view;view();
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());
  $("list").replaceChildren(...S.pis.map(p=>{let armed=false;const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,p.state.unit):p.error})),b)}))}
 $("edit").onclick=()=>{$("manage").hidden=!$("manage").hidden;$("edit").textContent=$("manage").hidden?"Edit Pis":"Done"};
 $("f").onsubmit=async e=>{e.preventDefault();if(await call("add-pi",Object.fromEntries(new FormData($("f")))))$("f").reset()};
@@ -732,12 +1022,43 @@ call("state");setInterval(()=>{if(!busy)call("state")},2000);
 
 def main():
     load(SAVE, config)
+    load(ECOFLOW_SAVE, ecoflow)
+    threading.Thread(target=watch_ecoflow, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app})
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow}, only_here=("ecoflow",))
 
 if __name__ == "__main__": main()
 PYTHON
 remember_version
+
+# The pass for this Pi's own screen and for pi-ecoflow. Only your account can read it.
+as_owner mkdir -p "$home/.config/pi-library"
+as_owner chmod 700 "$home/.config/pi-library"
+printf '%s' "$token" | as_owner bash -c 'umask 077; cat > "$1"' - "$home/.config/pi-library/screen-token"
+cat > "$keys" <<'PROGRAM'
+#!/usr/bin/env python3
+# Asks for your EcoFlow keys and hands them to Command center on this Pi.
+import getpass, json, os, sys, urllib.error, urllib.request
+
+try:
+    with open(os.path.expanduser("~/.config/pi-library/screen-token")) as f: token = f.read().strip()
+except OSError: sys.exit("Run this from the account that installed Command center, without sudo.")
+print("Paste each key and press Enter. Nothing shows while you paste, so nobody can read it over your shoulder.")
+try: keys = {"access": getpass.getpass("AccessKey: ").strip(), "secret": getpass.getpass("SecretKey: ").strip()}
+except (EOFError, KeyboardInterrupt): sys.exit("\nNothing was changed.")
+print("Checking the keys with EcoFlow...")
+request = urllib.request.Request("http://localhost:8081/ecoflow", json.dumps(keys).encode(), {"Cookie": "screen=" + token, "X-Panel": "1"})
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as answer: found = json.load(answer)["ecoflow"]
+except urllib.error.HTTPError as error:
+    try: why = json.load(error)["error"]
+    except (ValueError, KeyError): why = f"Command center answered with error {error.code}. Install it again from the menu."
+    sys.exit("Not saved. " + why)
+except (OSError, ValueError, KeyError): sys.exit("Not saved. Command center is not answering on this Pi.")
+print(f"Saved. {found['name']} is on the EcoFlow Power Monitoring tab.")
+if found["problem"]: print("EcoFlow says: " + found["problem"])
+PROGRAM
+chmod 755 "$keys"
 
 screen=no
 if command -v labwc >/dev/null; then
@@ -749,9 +1070,13 @@ if command -v labwc >/dev/null; then
 #!/usr/bin/env bash
 # Waits for the command center, then shows it full screen.
 until curl -fs http://localhost:8081/ >/dev/null; do sleep 2; done
+# Hands in this screen's pass from a private file, because other programs can see a command's words.
+start="$HOME/.config/pi-library/start.html"
+(umask 077; printf '<form id="f" method="post" action="http://localhost:8081/screen"><input type="hidden" name="token" value="%s"></form><script>f.submit()</script>' \
+  "$(cat "$HOME/.config/pi-library/screen-token")" > "$start")
 browser=$(command -v chromium || command -v chromium-browser)
 exec "$browser" --kiosk --noerrdialogs --disable-infobars --no-first-run --password-store=basic \
-  --ozone-platform=wayland --user-data-dir="$HOME/.config/pi-command-center" http://localhost:8081/
+  --ozone-platform=wayland --user-data-dir="$HOME/.config/pi-command-center" "file://$start"
 PROGRAM
   chmod 755 "$opener"
   as_owner mkdir -p "$(dirname "$autostart")"
@@ -763,16 +1088,21 @@ cat <<DONE
 
 The command center is running. Open it on your phone to add your Pis:
 
-  Address     http://$(hostname).local:8081
-  Or          http://$(hostname -I | awk '{print $1}'):8081
+  Address     https://$(hostname).local:8081
+  Or          https://$(hostname -I | awk '{print $1}'):8081
   Name        pi
   Password    $password
+
+The first time on each device, the browser warns about the certificate, because this Pi
+made its own. In Safari, tap Show Details, then visit this website. It should not ask
+again on that device. If it does for no reason you know of, do not sign in.
 
 For each Pi, install Control panel on it, then add its address and password here.
 DONE
 if [ "$screen" = yes ]; then
-  printf '\nIt fills this screen after the next restart:  sudo reboot\nTo leave it, press Alt+F4 on a keyboard, or uninstall it from another device.\n'
+  printf '\nIt fills the screen of this Pi after the next restart:  sudo reboot\nTo leave it, press Alt+F4 on a keyboard, or uninstall it from another device.\n'
 else
   printf '\nThis Pi has no desktop that can show it full screen, so use it from a web browser.\n'
 fi
+printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\n'
 # End of command-center
