@@ -782,16 +782,16 @@ form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1
 :focus-visible{outline:3px solid var(--red);outline-offset:2px}details{margin-top:12px}summary{cursor:pointer;color:var(--red);font-weight:600;padding:10px 0}
 </style></head><body><header><h1>Pi control panel</h1><button id="unit" style="width:auto;background:#fff;color:#7d0a29;border:0"></button></header><main>
 <p id="msg" role="status"></p><div id="devices"></div>
-<details id="addD"><summary>Add a device</summary><form id="fd"><label>Name<input name="name" maxlength="40" placeholder="Desk fan" required></label>
+<details id="addD"><summary>Add A Device</summary><form id="fd"><label>Name<input name="name" maxlength="40" placeholder="Desk fan" required></label>
 <label>What it is<select name="kind"><option value="switch">Switch (relay, light, on or off fan)</option><option value="speed">Speed or brightness (motor driver, LED)</option><option value="temperature">Temperature sensor</option><option value="motion">Motion sensor</option><option value="contact">Door switch or button</option></select></label>
 <label data-for="pin">GPIO number<select name="pin"></select></label><label data-for="relay">Turns on when the pin is<select name="relay"><option value="high">High (most devices)</option><option value="low">Low (many relay boards)</option></select></label>
-<label data-for="source">Sensor<select name="source"></select></label><button>Add device</button></form></details>
+<label data-for="source">Sensor<select name="source"></select></label><button>Add Device</button></form></details>
 <section id="rulesBox"><h2>Automatic rules</h2><div id="rules"></div>
-<details id="addR"><summary>Add a rule</summary><form id="fr"><label>When<select name="type"><option value="time">It is a certain time</option><option value="above">A temperature goes above</option><option value="below">A temperature goes below</option><option value="state">A sensor changes</option></select></label>
+<details id="addR"><summary>Add A Rule</summary><form id="fr"><label>When<select name="type"><option value="time">It is a certain time</option><option value="above">A temperature goes above</option><option value="below">A temperature goes below</option><option value="state">A sensor changes</option></select></label>
 <label data-r="time">Time<input name="at" type="time" value="19:00"></label><label data-r="above below">Sensor<select name="temp"></select></label><label data-r="above below">Limit<input name="limit" type="number" step="0.5" value="80"></label>
 <label data-r="state">Sensor<select name="sensor"></select></label><label data-r="state">Changes to<select name="on"><option value="1">Open, or movement</option><option value="">Closed, or no movement</option></select></label>
 <label>Then set<select name="target"></select></label><label>To<select name="value"><option value="100">On, or full speed</option><option value="75">75%</option><option value="50">50%</option><option value="25">25%</option><option value="0">Off</option></select></label>
-<label>Off again after (minutes)<input name="minutes" type="number" min="0" max="1440" value="0" placeholder="0 = stay"></label><button>Add rule</button></form></details></section></main><script>
+<label>Off again after (minutes)<input name="minutes" type="number" min="0" max="1440" value="0" placeholder="0 = stay"></label><button>Add Rule</button></form></details></section></main><script>
 "use strict";
 const $=i=>document.getElementById(i),fd=$("fd"),fr=$("fr");let S,busy=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
@@ -802,7 +802,7 @@ async function call(path,body){busy=true;try{const r=await fetch(location.origin
 function line(h){if(h.length<2)return"";const lo=Math.min(...h),hi=Math.max(...h),r=Math.max(hi-lo,1),ns="http://www.w3.org/2000/svg",s=document.createElementNS(ns,"svg"),p=document.createElementNS(ns,"polyline");
  s.setAttribute("viewBox","0 0 200 44");s.setAttribute("preserveAspectRatio","none");s.setAttribute("aria-hidden","true");p.setAttribute("points",h.map((v,i)=>i/(h.length-1)*200+","+(40-(v-lo)/r*36)).join(" "));p.setAttribute("fill","none");p.setAttribute("stroke","var(--red)");p.setAttribute("stroke-width","2");p.setAttribute("vector-effect","non-scaling-stroke");s.append(p);return s}
 function tile(d){const t=el("div",{className:"tile"}),v=d.value,rm=el("button",{className:"quiet",textContent:"Remove"});let armed=false;
- rm.onclick=()=>{if(armed)return call("remove-device",{id:d.id});armed=true;rm.textContent="Tap again to remove";hold=Date.now()+4000};
+ rm.onclick=()=>{if(armed)return call("remove-device",{id:d.id});armed=true;rm.textContent="Tap Again To Remove";hold=Date.now()+4000};
  if(d.kind=="switch"){const b=el("button",{className:"toggle",onclick:()=>call("set",{id:d.id,value:v?0:100})});b.setAttribute("role","switch");b.setAttribute("aria-checked",!!v);b.setAttribute("aria-label",d.name);t.append(el("div",{className:"row"},el("h3",{textContent:d.name}),b))}
  else if(d.kind=="speed"){const n=el("span",{className:"big",textContent:v+"%"}),r=el("input",{type:"range",min:0,max:100,step:5,value:v,oninput(){n.textContent=this.value+"%";hold=Date.now()+4000},onchange(){hold=0;call("set",{id:d.id,value:+this.value})}});r.setAttribute("aria-label",d.name);t.append(el("div",{className:"row"},el("h3",{textContent:d.name}),n),r)}
  else{const words={temperature:temp(v),motion:v==null?"No reading":v?"Movement":"Quiet",contact:v==null?"No reading":v?"Open":"Closed"};t.append(el("h3",{textContent:d.name}),el("span",{className:"big",textContent:words[d.kind]}));if(d.kind=="temperature")t.append(line(d.history))}
