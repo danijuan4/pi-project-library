@@ -491,6 +491,13 @@ def start_reboot(_): knock(REBOOT_SOCKET)
 
 def start_app_update(_): knock(RUN + f"/pi-library-{APP}.sock")
 
+MODEL = "/proc/device-tree/model"
+
+def model():
+    try:
+        with open(MODEL) as f: return f.read().strip("\0\n ")
+    except (OSError, ValueError): return ""
+
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
     try:
@@ -502,7 +509,7 @@ def system():
     disk = shutil.disk_usage("/")
     try: chip = int(open(CPU).read()) / 1000
     except (OSError, ValueError): chip = None
-    return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+    return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 

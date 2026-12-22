@@ -448,6 +448,13 @@ def start_reboot(_): knock(REBOOT_SOCKET)
 
 def start_app_update(_): knock(RUN + f"/pi-library-{APP}.sock")
 
+MODEL = "/proc/device-tree/model"
+
+def model():
+    try:
+        with open(MODEL) as f: return f.read().strip("\0\n ")
+    except (OSError, ValueError): return ""
+
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
     try:
@@ -459,7 +466,7 @@ def system():
     disk = shutil.disk_usage("/")
     try: chip = int(open(CPU).read()) / 1000
     except (OSError, ValueError): chip = None
-    return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+    return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 
@@ -564,6 +571,15 @@ def with_last_update(pi_id, system):
         words = last["text"].replace("Update failed", "Last update failed" + when, 1) if how == "failed" else f"Last update{when}: {last['text']}"
     return {**system, "update": {**now, "state": how, "text": words}}
 
+def use_machine_name(pi, system):
+    """Phones capitalize what you type, so take the spelling from the Pi itself when it is the same name."""
+    plain = lambda name: re.sub(r"[^a-z0-9]", "", name.lower())
+    host = str(system.get("host") or "")[:40]
+    if plain(host) and pi["name"] != host and plain(pi["name"]) == plain(host):
+        pi["name"] = host
+        return True
+    return False
+
 def look(pi):
     try: result = {"state": ask(pi, "state"), "error": None}
     except Bad as error: result = {"state": None, "error": str(error)}
@@ -572,6 +588,9 @@ def look(pi):
             seen[pi["id"]] = result
             if result["state"] and (result["state"]["system"].get("app") or {}).get("state") == "running": updating[pi["id"]] = time.monotonic()
             elif result["state"]: updating.pop(pi["id"], None)
+            if result["state"] and use_machine_name(pi, result["state"]["system"]):
+                try: save(SAVE, config)
+                except OSError as error: print("could not save:", error, flush=True)
             if result["state"]: remember(pi["id"], result["state"]["system"])
 
 def watch(pi):
@@ -588,6 +607,7 @@ def add_pi(q):
     if ":" not in address: address += ":8080"
     pi = {"name": text(q.get("name"), "Pi"), "address": address, "password": str(q.get("password") or "").strip()}
     answer = ask(pi, "state")
+    use_machine_name(pi, answer["system"])
     with lock:
         if any(p["address"] == address for p in config["pis"]): raise Bad("That Pi is already here.")
         pi["id"] = config["next"]; config["next"] += 1
@@ -651,16 +671,16 @@ PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name
 :root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d}
 *{box-sizing:border-box;min-width:0}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.35 system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 header{background:#a80f38;padding:10px 18px;display:flex;align-items:center;gap:18px;position:sticky;top:0;z-index:1}#time{font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}#date{flex:1}
-main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}
+main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}.lv{font-weight:700;color:#6fdc97}.lv1{color:#ffd166}.lv2{color:#ff9d4d}.lv3{color:#ff7b7b}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,180px),1fr));gap:12px}
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
-#msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
+#msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
 </style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button></header><main><p id="msg" role="status"></p>
-<section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" placeholder="Garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
+<section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
 <div id="pis"></div></main><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="";
@@ -683,14 +703,27 @@ function updater(id,s){const up=s.update,own=!id||S.system.id&&s.id==S.system.id
  if(id&&!("app"in s))note("Install Control panel again on this Pi to get all the buttons");
  const buttons=[];if(up)buttons.push(sureButton(id,"update","Update System","Tap Again To Update"));for(const[n,a]of apps)if(a)buttons.push(sureButton(n,"update-app","Update "+a.name.replace(/\b[a-z]/g,c=>c.toUpperCase()),"Tap Again To Update",id));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap Again To Reboot"));
  if(buttons.length)out.push(el("div",{className:"acts"},...buttons));return out}
-function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),bits=[["Chip "+temp(s.chip,u),s.chip>=75],["Memory "+s.memory+"%",s.memory>=90],["Busy "+s.load+"%",s.load>=95],["Storage "+s.disk+"%",s.disk>=90],["On for "+up(s.up),false]];
- if(down.length)bits.push(["Stopped: "+down.join(", "),true]);return el("div",{className:"pi"},el("h2",{textContent:name}),...bits.map(([t,h])=>el("span",{className:h?"hot":"stat",textContent:t})),...updater(id,s))}
-function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.update,S.system.app]);if(key==shown)return;shown=key;const kids=[];let u="F";
+// Chip limits in °C, checked against the Raspberry Pi documentation (frequency management and
+// cooling) in December 2026. The first match wins. A model that is not here gets no colors.
+const HARDWARE=[
+ {is:/^Raspberry Pi 3 Model [AB] Plus/,steps:[60,80,85],first:"slows down slightly"},
+ {is:/^Raspberry Pi 5 Model/,steps:[75,80,85],first:"its fan runs at full speed"},
+ {is:/^Raspberry Pi (Model|Zero|[1-4] Model|Compute Module|400|500)/,steps:[80,80,85]}];
+const chipSteps=m=>HARDWARE.find(h=>h.is.test(m||""))?.steps,level=(v,steps)=>steps.filter(x=>v>=x).length;
+const shortModel=m=>m.replace(/^Raspberry /,"").replace(/ Rev .*/,"").replace(/ Plus/,"+");
+function limits(s,u){const m=s?.model,h=HARDWARE.find(h=>h.is.test(m||"")),t=c=>temp(c,u);if(!m)return"Model not known yet. Tap Update Control Panel on this Pi.";if(!h)return shortModel(m)+": no verified temperature limits, so its chip has no color.";
+ return shortModel(m)+": "+(h.first?"yellow from "+t(h.steps[0])+" ("+h.first+"), ":"")+"orange from "+t(80)+" (slows down), red from "+t(85)+" (its limit)."}
+function reading(label,words,n,names){const say=n?" "+names[n-1]:"";return el("span",{className:"stat"},label+" ",el("span",{className:"lv lv"+n,textContent:words+say}))}
+function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),use=(label,v)=>reading(label,v+"%",[0,1,3][level(v,[75,90])],["High","","Very High"]),bits=[
+  s.chip==null?el("span",{className:"stat",textContent:"Chip --"}):chipSteps(s.model)?reading("Chip",temp(s.chip,u),level(s.chip,chipSteps(s.model)),["Warm","Hot, Slowed","Too Hot"]):el("span",{className:"stat",textContent:"Chip "+temp(s.chip,u)}),
+  use("Memory",s.memory),use("Busy",s.load),use("Storage",s.disk),el("span",{className:"stat",textContent:"On for "+up(s.up)})];
+ if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...updater(id,s))}
+function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
  if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);
- $("list").replaceChildren(...S.pis.map(p=>{let armed=false;const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{textContent:p.name+" ("+p.address+")"}),b)}))}
+ $("list").replaceChildren(...S.pis.map(p=>{let armed=false;const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,p.state.unit):p.error})),b)}))}
 $("edit").onclick=()=>{$("manage").hidden=!$("manage").hidden;$("edit").textContent=$("manage").hidden?"Edit Pis":"Done"};
 $("f").onsubmit=async e=>{e.preventDefault();if(await call("add-pi",Object.fromEntries(new FormData($("f")))))$("f").reset()};
 call("state");setInterval(()=>{if(!busy)call("state")},2000);
