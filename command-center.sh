@@ -485,6 +485,47 @@ def machine():
         with open("/etc/machine-id") as f: return hashlib.sha256(f"pi-library {f.read().strip()} {socket.gethostname()}".encode()).hexdigest()[:16]
     except OSError: return ""
 
+NET, NET_PROC = "/sys/class/net", "/proc/net"
+net_lock = threading.Lock()
+net_last = {"card": None, "at": 0, "bytes": None, "rate": (None, None)}
+
+def default_route():
+    """The network card and router this Pi uses for everything outside, as (card, address)."""
+    try:
+        with open(NET_PROC + "/route") as f: rows = [line.split() for line in f][1:]
+    except OSError: return None, None
+    ways = [r for r in rows if len(r) > 7 and r[1] == "00000000" and int(r[3], 16) & 2]
+    if not ways: return None, None
+    best = min(ways, key=lambda r: int(r[6]))
+    return best[0], socket.inet_ntoa(bytes.fromhex(best[2])[::-1])
+
+def signal_strength(card):
+    """Wi-Fi signal in dBm, from the kernel, or from iw where the kernel no longer lists it."""
+    try:
+        with open(NET_PROC + "/wireless") as f: found = re.search(rf"^\s*{re.escape(card)}:\s+\S+\s+\S+\s+(-?\d+)", f.read(), re.M)
+        if not found: found = re.search(r"signal: (-?\d+) dBm", subprocess.run(["iw", "dev", card, "link"], capture_output=True, text=True, timeout=3).stdout)
+    except (OSError, subprocess.SubprocessError): found = None
+    return int(found[1]) if found and -120 <= int(found[1]) < 0 else None
+
+def network():
+    card, router = default_route()
+    if not card: return {"address": None, "kind": None, "signal": None, "down": None, "up": None}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.connect((router, 9)); address = s.getsockname()[0]  # sends nothing
+    except OSError: address = None
+    wifi = any(os.path.exists(f"{NET}/{card}/{name}") for name in ("wireless", "phy80211"))
+    with net_lock:
+        try: count = [int(open(f"{NET}/{card}/statistics/{way}_bytes").read()) for way in ("rx", "tx")]
+        except (OSError, ValueError): count = None
+        now, last = time.monotonic(), net_last
+        passed = now - last["at"]
+        if count and (passed >= 1.5 or last["card"] != card):  # several screens may ask at once, so keep each measurement for a moment
+            same = last["card"] == card and last["bytes"] and passed < 15
+            last["rate"] = tuple(round(max(0, new - old) * 8 / passed) for new, old in zip(count, last["bytes"])) if same else (None, None)
+            last.update(card=card, at=now, bytes=count)
+        down, up = last["rate"]
+    return {"address": address, "kind": "wifi" if wifi else "cable", "signal": signal_strength(card) if wifi else None, "down": down, "up": up}
+
 def system():
     memory = {k: int(v.split()[0]) for k, v in (line.split(":") for line in open("/proc/meminfo"))}
     disk = shutil.disk_usage("/")
@@ -492,7 +533,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "network": network()}
 
 def certificate():
     """This Pi's own certificate, made once. The key stays the same for good, so other Pis can recognize it."""
@@ -934,6 +975,54 @@ def ecoflow_state():
                 "at": time.strftime("%H:%M", time.localtime(seen["at"])) if seen["at"] else None,
                 "problem": seen["error"] or (None if seen["online"] else "Off, or not connected to the internet.")}
 
+# Whether the internet is reachable from here. It opens a connection to two well-known
+# addresses and closes it again, so nothing about this home is sent.
+INTERNET = [("1.1.1.1", 443), ("8.8.8.8", 443)]
+INTERNET_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "internet.json")
+INTERNET_EVERY = 10  # seconds
+internet = {"since": None, "drop": None, "back": None}  # when watching began, and the last time it dropped and came back
+internet_now = {"up": None, "ms": None, "router": None}
+
+def knock_on(address, timeout=3):
+    """Milliseconds until it answers, or None. A refusal is an answer too."""
+    began = time.monotonic()
+    try: socket.create_connection(address, timeout).close()
+    except ConnectionRefusedError: pass
+    except OSError: return None
+    return max(1, round((time.monotonic() - began) * 1000))
+
+def check_internet():
+    # Two rounds before calling it down, because Wi-Fi loses a moment now and then.
+    for wait in (0, 2):
+        time.sleep(wait)
+        ms = next((ms for ms in map(knock_on, INTERNET) if ms), None)
+        if ms: break
+    router = None
+    if not ms:
+        gate = default_route()[1]
+        router = "none" if not gate else "up" if any(knock_on((gate, port), 2) for port in (53, 80, 443)) else "down"
+    now = int(time.time())
+    before = dict(internet)
+    if not internet["since"]: internet["since"] = now
+    if not ms and (not internet["drop"] or internet["back"]): internet.update(drop=now, back=None)
+    if ms and internet["drop"] and not internet["back"]: internet["back"] = now
+    internet_now.update(up=bool(ms), ms=ms, router=router)
+    if internet != before: save(INTERNET_SAVE, internet)
+
+def watch_internet():
+    while True:
+        try: check_internet()
+        except Exception as error: print("internet:", error, flush=True)
+        time.sleep(INTERNET_EVERY)
+
+def internet_state():
+    def when(t):
+        if not t: return None
+        d = time.localtime(t)
+        return ("Today" if d[:3] == time.localtime()[:3] else time.strftime("%b ", d) + str(d.tm_mday)) + time.strftime(" %H:%M", d)
+    drop, back = internet["drop"], internet["back"]
+    return {**internet_now, "since": when(internet["since"]), "drop": when(drop), "minutes": None if not drop else round(((back or time.time()) - drop) / 60, 1), "over": bool(back)}
+
 def state():
     own = system()
     remember(0, own)
@@ -943,7 +1032,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"ecoflow": ecoflow_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -955,12 +1044,13 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
-.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
+.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}.mid{font-size:28px}.net{justify-content:start;gap:6px}.both{display:flex;justify-content:space-between;gap:10px;font-size:22px;margin-bottom:4px}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button></div></header><main><p id="msg" role="status"></p>
+</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-pis" role="tabpanel" aria-labelledby="tab-pis"><section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
 <div id="pis"></div></div>
+<div id="view-network" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-power" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
@@ -1005,14 +1095,24 @@ function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e
  if(r){const low=r.battery==null?0:r.battery<=10?3:r.battery<=20?1:0,way={charging:"Charging",discharging:"In use",idle:"Idle"}[r.way]||"";
   out.push(el("div",{className:"grid three"},box("Battery",r.battery==null?"--":r.battery+"%",(low?(low==3?"Very Low. ":"Low. "):"")+way,r.battery==null?"":"lv lv"+low),box(r.way=="charging"?"Full in":"Time left",r.minutes?lasts(r.minutes):"--"),box("Power in",w(r.in)),box("Power out",w(r.out)),box("From the wall",w(r.wall)),box("From solar",w(r.solar))))}
  out.push(el("div",{className:"acts",style:"margin:16px 4px"},sureButton(0,"remove-ecoflow","Remove EcoFlow Keys","Tap Again To Remove")));return out}
-function view(){const on=location.hash=="#power"?"power":"pis";for(const v of["pis","power"]){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden"}
-for(const v of["pis","power"])$("tab-"+v).onclick=()=>{location.hash=v;view()};
+const rate=b=>b==null?"--":b>=1e6?(b/1e6).toFixed(b>=1e7?0:1)+" Mbps":b>=1000?Math.round(b/1000)+" kbps":b?"Under 1 kbps":"0 kbps";
+// How strong Wi-Fi has to be is our own choice: -60 dBm and up is good, below -70 is weak.
+function online(name,s,error){const n=s?.network,off=!s&&/^Not answering/.test(error||""),row=(...k)=>el("span",{className:"stat"},...k),t=el("div",{className:"tile net"},el("div",{className:"both"},el("b",{textContent:name}),el("span",{className:"lv lv"+(s?0:off?3:1),textContent:s?"Online":off?"Offline":"Check"})));
+ if(!s)t.append(row(error||""));else if(!n)t.append(row("Update Control Panel on this Pi to see its network"));else{const g=n.signal,l=g>=-60?0:g>=-70?1:3;t.append(row(n.address||"No address"),n.kind=="wifi"?row("Wi-Fi ",g==null?"":el("span",{className:"lv lv"+l,textContent:["Strong","Fair","","Weak"][l]+", "+g+" dBm"})):row(n.kind=="cable"?"Cable":"No connection"),row("Receiving "+rate(n.down)),row("Sending "+rate(n.up)))}return t}
+function net(){const i=S.internet,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),el("span",{className:"stat",textContent:small})),own=S.system,listed=own.id&&S.pis.some(p=>p.state?.system.id==own.id);
+ const why={up:"Your router still answers, so the problem is beyond it",down:"Your router does not answer either",none:"This screen's Pi has no network connection"}[i.router]||"",lasted=i.minutes==null?"":i.minutes<1?"less than a minute":lasts(i.minutes);
+ return[el("div",{className:"grid three",style:"margin-top:14px"},box("Internet",i.up==null?"--":i.up?"Up":"Down",i.up==null?"Checking":i.up?"Checked every 10 seconds":why,i.up==null?"":"lv lv"+(i.up?0:3)),box("Response time",i.ms==null?"--":i.ms+" ms","Lower is better"),
+  i.drop?box("Last dropped",i.drop,i.over?"For "+lasted:"Still down, "+lasted+" so far","mid"):box("Last dropped","Never",i.since?"Since watching began, "+i.since:"","mid")),
+  el("div",{className:"grid three",style:"margin-top:12px"},...S.pis.map(p=>online(p.name,p.state?.system,p.error)),...(listed?[]:[online("This screen",own)]))]}
+const VIEWS=["pis","power","network"];
+function view(){const on=VIEWS.find(v=>location.hash=="#"+v)||"pis";for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden"}
+for(const v of VIEWS)$("tab-"+v).onclick=()=>{location.hash=v;view()};
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow]);if(key==shown)return;shown=key;const kids=[];let u="F";
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());
  $("list").replaceChildren(...S.pis.map(p=>{let armed=false;const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,p.state.unit):p.error})),b)}))}
 $("edit").onclick=()=>{$("manage").hidden=!$("manage").hidden;$("edit").textContent=$("manage").hidden?"Edit Pis":"Done"};
 $("f").onsubmit=async e=>{e.preventDefault();if(await call("add-pi",Object.fromEntries(new FormData($("f")))))$("f").reset()};
@@ -1023,7 +1123,8 @@ call("state");setInterval(()=>{if(!busy)call("state")},2000);
 def main():
     load(SAVE, config)
     load(ECOFLOW_SAVE, ecoflow)
-    threading.Thread(target=watch_ecoflow, daemon=True).start()
+    load(INTERNET_SAVE, internet)
+    for job in (watch_ecoflow, watch_internet): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
     serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow}, only_here=("ecoflow",))
 

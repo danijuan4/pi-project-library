@@ -524,6 +524,47 @@ def machine():
         with open("/etc/machine-id") as f: return hashlib.sha256(f"pi-library {f.read().strip()} {socket.gethostname()}".encode()).hexdigest()[:16]
     except OSError: return ""
 
+NET, NET_PROC = "/sys/class/net", "/proc/net"
+net_lock = threading.Lock()
+net_last = {"card": None, "at": 0, "bytes": None, "rate": (None, None)}
+
+def default_route():
+    """The network card and router this Pi uses for everything outside, as (card, address)."""
+    try:
+        with open(NET_PROC + "/route") as f: rows = [line.split() for line in f][1:]
+    except OSError: return None, None
+    ways = [r for r in rows if len(r) > 7 and r[1] == "00000000" and int(r[3], 16) & 2]
+    if not ways: return None, None
+    best = min(ways, key=lambda r: int(r[6]))
+    return best[0], socket.inet_ntoa(bytes.fromhex(best[2])[::-1])
+
+def signal_strength(card):
+    """Wi-Fi signal in dBm, from the kernel, or from iw where the kernel no longer lists it."""
+    try:
+        with open(NET_PROC + "/wireless") as f: found = re.search(rf"^\s*{re.escape(card)}:\s+\S+\s+\S+\s+(-?\d+)", f.read(), re.M)
+        if not found: found = re.search(r"signal: (-?\d+) dBm", subprocess.run(["iw", "dev", card, "link"], capture_output=True, text=True, timeout=3).stdout)
+    except (OSError, subprocess.SubprocessError): found = None
+    return int(found[1]) if found and -120 <= int(found[1]) < 0 else None
+
+def network():
+    card, router = default_route()
+    if not card: return {"address": None, "kind": None, "signal": None, "down": None, "up": None}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.connect((router, 9)); address = s.getsockname()[0]  # sends nothing
+    except OSError: address = None
+    wifi = any(os.path.exists(f"{NET}/{card}/{name}") for name in ("wireless", "phy80211"))
+    with net_lock:
+        try: count = [int(open(f"{NET}/{card}/statistics/{way}_bytes").read()) for way in ("rx", "tx")]
+        except (OSError, ValueError): count = None
+        now, last = time.monotonic(), net_last
+        passed = now - last["at"]
+        if count and (passed >= 1.5 or last["card"] != card):  # several screens may ask at once, so keep each measurement for a moment
+            same = last["card"] == card and last["bytes"] and passed < 15
+            last["rate"] = tuple(round(max(0, new - old) * 8 / passed) for new, old in zip(count, last["bytes"])) if same else (None, None)
+            last.update(card=card, at=now, bytes=count)
+        down, up = last["rate"]
+    return {"address": address, "kind": "wifi" if wifi else "cable", "signal": signal_strength(card) if wifi else None, "down": down, "up": up}
+
 def system():
     memory = {k: int(v.split()[0]) for k, v in (line.split(":") for line in open("/proc/meminfo"))}
     disk = shutil.disk_usage("/")
@@ -531,7 +572,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "network": network()}
 
 def certificate():
     """This Pi's own certificate, made once. The key stays the same for good, so other Pis can recognize it."""
