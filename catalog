@@ -1,0 +1,5 @@
+pi-hole|Pi-hole|Blocks ads and trackers for every device on your Wi-Fi.
+chirp|CHIRP|Program ham radios from the Pi, over a USB programming cable.
+chirp-updater|CHIRP updater|Looks on the CHIRP website for a newer build and installs it.
+shared-drive|Shared drive|A folder on the Pi that opens in the Files app on iPhone and iPad.
+airplay-speaker|AirPlay speaker|Play music from an iPhone or iPad through speakers on the Pi.
