@@ -70,6 +70,8 @@ install_service() {
 SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
+  if [ -n "${3:-}" ]; then user_lines="$user_lines
+SupplementaryGroups=$3"; fi
   cat > "/opt/pi-library/$id.py"
   cat > "/etc/systemd/system/pi-$id.service" <<UNIT
 [Unit]

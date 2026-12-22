@@ -70,6 +70,8 @@ install_service() {
 SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
+  if [ -n "${3:-}" ]; then user_lines="$user_lines
+SupplementaryGroups=$3"; fi
   cat > "/opt/pi-library/$id.py"
   cat > "/etc/systemd/system/pi-$id.service" <<UNIT
 [Unit]
@@ -149,10 +151,91 @@ enable_onewire() {
   restart_needed=yes
 }
 
+# Lets this project start a system update. The project itself has no rights to change
+# the system: it can only knock on a socket, and systemd then runs one fixed script.
+updater_units=/etc/systemd/system/pilibrary-update
+install_updater() {
+  getent group pi-library >/dev/null || groupadd --system pi-library
+  install -d -m 755 /opt/pi-library
+  cat > /opt/pi-library/system-update.sh <<'UPDATE'
+#!/usr/bin/env bash
+# Updates this Pi, the same as: sudo apt-get update && sudo apt-get upgrade -y
+# It takes no input, so whoever starts it cannot make it do anything else.
+set -uo pipefail
+dir="${UPDATE_DIR:-/run/pi-library-update}"
+log="$dir/log"
+
+state() { echo "$1" > "$dir/state.new" && mv "$dir/state.new" "$dir/state"; }
+ended=failed
+trap 'state "$ended"' EXIT
+trap 'exit 1' TERM INT
+
+: > "$log"
+state running
+exec >> "$log" 2>&1
+
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+# Ubuntu's needrestart would restart the control panel, and switch things off, mid-update.
+export NEEDRESTART_SUSPEND=1
+
+dpkg --configure -a  # finishes an earlier update that lost power
+for try in 1 2 3 4 5 6; do
+  if apt-get update -q; then break; fi
+  [ "$try" -lt 6 ] || exit 1
+  sleep "${UPDATE_WAIT:-20}"  # the system's own daily check may be busy
+done
+# Nobody is there to answer questions, so settings files you changed are kept.
+apt-get upgrade -y -q -o DPkg::Lock::Timeout=900 \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold || exit 1
+
+if [ -e /run/reboot-required ] || grep -qE '^Setting up (linux-image|raspi-firmware|rpi-eeprom|libc6|systemd|dbus)' "$log"; then
+  touch "$dir/restart"  # stays until the Pi restarts, which empties /run
+fi
+ended="done"
+UPDATE
+  cat > "$updater_units.socket" <<'UNIT'
+[Unit]
+Description=Starts a system update for the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-update.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > "$updater_units@.service" <<'UNIT'
+[Unit]
+Description=System update started from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/flock -n -o /run/pi-library-update/lock /bin/bash /opt/pi-library/system-update.sh
+StandardInput=null
+StandardOutput=journal
+RuntimeDirectory=pi-library-update
+RuntimeDirectoryPreserve=yes
+UNIT
+  systemctl daemon-reload
+  systemctl enable pilibrary-update.socket
+  systemctl restart pilibrary-update.socket
+}
+# Control panel and Command center share the updater, so the last one out removes it.
+remove_updater() {
+  if [ -e /opt/pi-library/control-panel.py ] || [ -e /opt/pi-library/command-center.py ]; then return 0; fi
+  systemctl disable --now pilibrary-update.socket 2>/dev/null || true
+  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh
+  systemctl daemon-reload
+}
+
 [ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
 if [ "${1:-}" = --uninstall ]; then
   say "Removing it, with its devices and rules"
   remove_service
+  remove_updater
   say "Removed. The pins are free for something else."
   exit 0
 fi
@@ -167,8 +250,9 @@ password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
 printf 'PASSWORD=%s\nPORT=8080\n' "$password" > "/etc/pi-library/$id.env"
 chmod 600 "/etc/pi-library/$id.env"
 
-install_service "Control panel" <<'PYTHON'
-import base64, glob, hmac, json, os, shutil, signal, socket, sys, threading, time
+install_updater
+install_service "Control panel" pins pi-library <<'PYTHON'
+import base64, glob, hashlib, hmac, json, os, re, shutil, signal, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Bad(Exception): """A mistake to explain to the person using the page."""
@@ -221,14 +305,62 @@ def library_projects():
     names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
     return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
+UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
+update_asked = -1e9
+
+def update_status():
+    """What the system updater is doing, in words for the page. None if it is not installed."""
+    if not os.path.exists(UPDATE_SOCKET): return None
+    def read(name):
+        try:
+            with open(f"{UPDATE_DIR}/{name}", errors="replace") as f: return f.read()
+        except OSError: return ""
+    state, log = read("state").strip() or "idle", read("log")
+    counts = re.search(r"^(\d+) upgraded, (\d+) newly installed, \d+ to remove and (\d+) not upgraded", log, re.M)
+    total = int(counts[1]) + int(counts[2]) if counts else 0
+    unreachable = "\nW: Some index files failed to download" in log
+    if state == "running":
+        done = len(re.findall(r"^Setting up ", log, re.M))
+        words = "Checking for updates" if not counts else f"Installing updates, {min(done, total)} of {total} done" if "\nUnpacking " in log else f"Downloading {total} updates"
+    elif time.monotonic() - update_asked < 5: state, words = "running", "Starting the update"
+    elif state == "done" and unreachable and not total:
+        state, words = "failed", "Update failed: the package lists could not be refreshed. Check the internet connection"
+    elif state == "done":
+        words = f"{total} updates installed" if total else "Already up to date"
+        words += time.strftime(" at %H:%M", time.localtime(os.path.getmtime(UPDATE_DIR + "/state")))
+        if int(counts[3]) if counts else 0: words += f", {counts[3]} held back by the system"
+        if unreachable: words += ", but some package lists could not be refreshed"
+    elif state == "failed":
+        reason = re.search(r"^E: (.*)", log, re.M)
+        words = "Update failed: " + (reason[1][:160] if reason else "it stopped early")
+    else: words = ""
+    return {"state": state, "text": words, "restart": state != "running" and os.path.exists(UPDATE_DIR + "/restart")}
+
+def start_update(_):
+    global update_asked
+    now = update_status()
+    if now is None: raise Bad("Install this project again from the menu to turn on updates.")
+    if now["state"] == "running": raise Bad("An update is already running.")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5); s.connect(UPDATE_SOCKET)
+    except OSError as error: raise Bad(f"The updater could not be started ({error.strerror or error}).")
+    update_asked = time.monotonic()
+
+def machine():
+    """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
+    try:
+        with open("/etc/machine-id") as f: return hashlib.sha256(f"pi-library {f.read().strip()} {socket.gethostname()}".encode()).hexdigest()[:16]
+    except OSError: return ""
+
 def system():
     memory = {k: int(v.split()[0]) for k, v in (line.split(":") for line in open("/proc/meminfo"))}
     disk = shutil.disk_usage("/")
     try: chip = int(open(CPU).read()) / 1000
     except (OSError, ValueError): chip = None
-    return {"host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+    return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status()}
 
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
@@ -275,7 +407,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(page, state, actions):
     server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
-    server.page, server.state, server.actions = page, state, actions
+    version = hashlib.sha256(page.encode()).hexdigest()[:12]  # an open page reloads itself when this changes
+    server.page, server.state, server.actions = page, lambda: {**state(), "version": version}, actions
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 import collections
@@ -474,7 +607,7 @@ def locked(action, keep=True):
     return run
 
 ACTIONS = {"add-device": locked(add_device), "remove-device": locked(remove_device), "add-rule": locked(add_rule),
-           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit)}
+           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update}
 
 def sources():
     return ["cpu"] + sorted(os.path.basename(p) for p in glob.glob(os.path.join(W1, "28-*")))
@@ -534,7 +667,7 @@ function say(r){const w=r.when,t=r.then,set=t.value==0?"turn off "+name(t.device
  return when+", "+set+(t.minutes&&t.value?" for "+t.minutes+" minutes":"")+"."}
 const fill=(s,list)=>{const k=JSON.stringify(list);if(s.dataset.k==k)return;const old=s.value;s.dataset.k=k;s.replaceChildren(...list.map(([v,t])=>el("option",{value:v,textContent:t})));if(list.some(([v])=>v==old))s.value=old};
 let hold=0;
-function draw(){$("unit").textContent="Show \u00b0"+(S.unit=="F"?"C":"F");
+function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("unit").textContent="Show \u00b0"+(S.unit=="F"?"C":"F");
  if(Date.now()>hold){const f=document.activeElement?.getAttribute?.("aria-label");$("devices").replaceChildren(...S.devices.map(tile));if(f)[...$("devices").querySelectorAll("[aria-label]")].find(e=>e.getAttribute("aria-label")==f)?.focus()}
  if(!S.devices.length){$("devices").replaceChildren(el("p",{textContent:"Nothing here yet. Add your first device below. The Pi's own chip temperature needs no wiring, so it is a good first try."}));if(!S.seen){$("addD").open=true}}
  $("rules").replaceChildren(...(S.rules.length?S.rules.map(r=>el("div",{className:"row rule"},el("span",{textContent:say(r)}),el("button",{className:"quiet",textContent:"Remove",onclick:()=>call("remove-rule",{id:r.id})}))):[el("p",{className:"soft",textContent:"No rules yet. For example: when Garage goes above 85\u00b0F, turn on Desk fan."})]));
