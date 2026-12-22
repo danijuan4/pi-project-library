@@ -409,6 +409,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
+VERSION = "1.11"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -531,7 +532,7 @@ def system():
     disk = shutil.disk_usage("/")
     try: chip = int(open(CPU).read()) / 1000
     except (OSError, ValueError): chip = None
-    return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+    return {"version": VERSION, "id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "network": network()}
 
@@ -1023,6 +1024,21 @@ def internet_state():
     drop, back = internet["drop"], internet["back"]
     return {**internet_now, "since": when(internet["since"]), "drop": when(drop), "minutes": None if not drop else round(((back or time.time()) - drop) / 60, 1), "over": bool(back)}
 
+LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
+NEWEST_EVERY = 900  # seconds
+newest = {}  # project id -> the newest version in the library
+
+def check_newest():
+    with urllib.request.urlopen(LIBRARY, timeout=10) as answer: projects = json.loads(answer.read(2000000))
+    found = {p["id"]: p["version"] for p in projects if p["id"] in ("control-panel", APP) and re.fullmatch(r"\d{1,4}\.\d{1,4}", p["version"])}
+    with lock: newest.update(found)
+
+def watch_newest():
+    while True:
+        try: check_newest()
+        except Exception as error: print("newest versions:", error, flush=True)  # the last known ones stay
+        time.sleep(NEWEST_EVERY)
+
 def state():
     own = system()
     remember(0, own)
@@ -1032,7 +1048,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -1088,10 +1104,15 @@ const shortModel=m=>m.replace(/^Raspberry /,"").replace(/ Rev .*/,"").replace(/ 
 function limits(s,u){const m=s?.model,h=HARDWARE.find(h=>h.is.test(m||"")),t=c=>temp(c,u);if(!m)return"Model not known yet. Tap Update Control Panel on this Pi.";if(!h)return shortModel(m)+": no verified temperature limits, so its chip has no color.";
  return shortModel(m)+": "+(h.first?"yellow from "+t(h.steps[0])+" ("+h.first+"), ":"")+"orange from "+t(80)+" (slows down), red from "+t(85)+" (its limit)."}
 function reading(label,words,n,names){const say=n?" "+names[n-1]:"";return el("span",{className:"stat"},label+" ",el("span",{className:"lv lv"+n,textContent:words+say}))}
+// The library's list can be a few minutes old, so a version already running somewhere counts as out too.
+const order=v=>v.split(".").reduce((n,x)=>n*1e4+ +x,0);
+function newest(app){const all=[S.newest?.[app],...(app=="control-panel"?S.pis.map(p=>p.state?.system.version):[S.system.version])].filter(Boolean);return all.sort((a,b)=>order(b)-order(a))[0]}
+function version(name,app,v){const top=newest(app);if(!v)return el("span",{className:"hot",textContent:name+" is older than 1.10"});
+ if(order(v)<order(top))return el("span",{className:"hot",textContent:name+" "+v+", "+top+" is out"});return el("span",{className:"stat",textContent:name+" "+v+(S.newest?.[app]?", newest":"")})}
 function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),use=(label,v)=>reading(label,v+"%",[0,1,3][level(v,[75,90])],["High","","Very High"]),bits=[
   s.chip==null?el("span",{className:"stat",textContent:"Chip --"}):chipSteps(s.model)?reading("Chip",temp(s.chip,u),level(s.chip,chipSteps(s.model)),["Warm","Hot, Slowed","Too Hot"]):el("span",{className:"stat",textContent:"Chip "+temp(s.chip,u)}),
   use("Memory",s.memory),use("Busy",s.load),use("Storage",s.disk),el("span",{className:"stat",textContent:"On for "+up(s.up)})];
- if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...updater(id,s))}
+ if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...(id?[version("Control panel","control-panel",s.version)]:[]),...(!id||S.system.id&&s.id==S.system.id?[version("Command center","command-center",S.system.version)]:[]),...updater(id,s))}
 const lasts=m=>m>=2880?Math.round(m/1440)+" days":m>=60?Math.floor(m/60)+"h"+(m%60?" "+Math.round(m%60)+"m":""):Math.round(m)+" min";
 function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e.reading,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),w=v=>v==null?"--":v+" W";
  const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+e.at})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]))];
@@ -1135,7 +1156,7 @@ const VIEWS=["pis","power","network"];
 function view(){const on=VIEWS.find(v=>location.hash=="#"+v)||"pis";for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden";fit()}
 for(const v of VIEWS)$("tab-"+v).onclick=()=>{location.hash=v;first();view()};
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
@@ -1151,7 +1172,7 @@ def main():
     load(SAVE, config)
     load(ECOFLOW_SAVE, ecoflow)
     load(INTERNET_SAVE, internet)
-    for job in (watch_ecoflow, watch_internet): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
     serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow}, only_here=("ecoflow",))
 

@@ -448,6 +448,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
+VERSION = "1.10"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -570,7 +571,7 @@ def system():
     disk = shutil.disk_usage("/")
     try: chip = int(open(CPU).read()) / 1000
     except (OSError, ValueError): chip = None
-    return {"id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+    return {"version": VERSION, "id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
             "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "network": network()}
 
@@ -967,7 +968,7 @@ form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1
 <label data-r="time">Time<input name="at" type="time" value="19:00"></label><label data-r="above below">Sensor<select name="temp"></select></label><label data-r="above below">Limit<input name="limit" type="number" step="0.5" value="80"></label>
 <label data-r="state">Sensor<select name="sensor"></select></label><label data-r="state">Changes to<select name="on"><option value="1">Open, or movement</option><option value="">Closed, or no movement</option></select></label>
 <label>Then set<select name="target"></select></label><label>To<select name="value"><option value="100">On, or full speed</option><option value="75">75%</option><option value="50">50%</option><option value="25">25%</option><option value="0">Off</option></select></label>
-<label>Off again after (minutes)<input name="minutes" type="number" min="0" max="1440" value="0" placeholder="0 = stay"></label><button>Add Rule</button></form></details></section></main><script>
+<label>Off again after (minutes)<input name="minutes" type="number" min="0" max="1440" value="0" placeholder="0 = stay"></label><button>Add Rule</button></form></details></section><p class="soft" id="version"></p></main><script>
 "use strict";
 const $=i=>document.getElementById(i),fd=$("fd"),fr=$("fr");let S,busy=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
@@ -988,7 +989,7 @@ function say(r){const w=r.when,t=r.then,set=t.value==0?"turn off "+name(t.device
  return when+", "+set+(t.minutes&&t.value?" for "+t.minutes+" minutes":"")+"."}
 const fill=(s,list)=>{const k=JSON.stringify(list);if(s.dataset.k==k)return;const old=s.value;s.dataset.k=k;s.replaceChildren(...list.map(([v,t])=>el("option",{value:v,textContent:t})));if(list.some(([v])=>v==old))s.value=old};
 let hold=0;
-function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("unit").textContent="Show \u00b0"+(S.unit=="F"?"C":"F");
+function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("version").textContent="Control panel version "+S.system.version;$("unit").textContent="Show \u00b0"+(S.unit=="F"?"C":"F");
  if(Date.now()>hold){const f=document.activeElement?.getAttribute?.("aria-label");$("devices").replaceChildren(...S.devices.map(tile));if(f)[...$("devices").querySelectorAll("[aria-label]")].find(e=>e.getAttribute("aria-label")==f)?.focus()}
  if(!S.devices.length){$("devices").replaceChildren(el("p",{textContent:"Nothing here yet. Add your first device below. The Pi's own chip temperature needs no wiring, so it is a good first try."}));if(!S.seen){$("addD").open=true}}
  $("rules").replaceChildren(...(S.rules.length?S.rules.map(r=>el("div",{className:"row rule"},el("span",{textContent:say(r)}),el("button",{className:"quiet",textContent:"Remove",onclick:()=>call("remove-rule",{id:r.id})}))):[el("p",{className:"soft",textContent:"No rules yet. For example: when Garage goes above 85\u00b0F, turn on Desk fan."})]));

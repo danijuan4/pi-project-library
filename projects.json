@@ -2,6 +2,7 @@
  {
   "id": "control-panel",
   "name": "Control panel",
+  "version": "1.10",
   "group": "Pins and sensors",
   "what": "A web page for your phone with switches, fan speeds, live sensor readings and automatic rules, such as: when the garage goes above 85°F, turn the fan on.",
   "need": "Any Pi with free pins",
@@ -43,6 +44,7 @@
  {
   "id": "command-center",
   "name": "Command center",
+  "version": "1.11",
   "group": "Pins and sensors",
   "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. Other tabs show an EcoFlow Delta 3 Max Plus, and your internet and network connections.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
@@ -58,6 +60,7 @@
  {
   "id": "cooling-fan",
   "name": "Cooling fan",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Speeds a fan up and down with the Pi's own temperature, or just switches it on and off.",
   "need": "Any Pi with free pins. A Pi 5 fan on the FAN connector already does this by itself",
@@ -110,6 +113,7 @@
  {
   "id": "temperature-alert",
   "name": "Temperature alert",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Sends your phone an alert when a room, freezer or fish tank gets too hot or too cold.",
   "need": "Any Pi with free pins and internet",
@@ -158,6 +162,7 @@
  {
   "id": "door-alert",
   "name": "Door alert",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Sends your phone an alert when a door or window opens, and again if it is left open.",
   "need": "Any Pi with free pins and internet",
@@ -193,6 +198,7 @@
  {
   "id": "motion-light",
   "name": "Motion light",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Turns a light on when someone walks by, then off a few minutes later.",
   "need": "Any Pi with free pins",
@@ -250,6 +256,7 @@
  {
   "id": "plant-waterer",
   "name": "Plant waterer",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Checks the soil and runs a small pump when it is dry, with limits on how long and how often it waters.",
   "need": "Any Pi with free pins",
@@ -316,6 +323,7 @@
  {
   "id": "power-button",
   "name": "Power button",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "Adds a button that shuts the Pi down safely, so you don't have to pull the plug.",
   "need": "A Pi 4 or older. A Pi 5 already has its own button",
@@ -351,6 +359,7 @@
  {
   "id": "pi-hole",
   "name": "Pi-hole",
+  "version": "1.1",
   "group": "Home and media",
   "what": "Blocks ads and trackers for every phone, tablet and computer on your Wi-Fi. It does not block YouTube ads.",
   "need": "Any Pi that stays on, and access to your router's settings",
@@ -366,6 +375,7 @@
  {
   "id": "shared-drive",
   "name": "Shared drive",
+  "version": "1.1",
   "group": "Home and media",
   "what": "A folder on the Pi that opens in the Files app on iPhone and iPad, and on Mac and Windows.",
   "need": "Any Pi. A USB disk is optional",
@@ -386,6 +396,7 @@
  {
   "id": "airplay-speaker",
   "name": "AirPlay speaker",
+  "version": "1.1",
   "group": "Home and media",
   "what": "Turns wired speakers into an AirPlay speaker, so an iPhone or iPad can play music through them.",
   "need": "Speakers. A Pi 3 has a headphone jack. A Pi 5 needs a USB sound card or HDMI",
@@ -406,6 +417,7 @@
  {
   "id": "chirp",
   "name": "CHIRP",
+  "version": "1.1",
   "group": "Radio and automation",
   "what": "Programs ham radios over a USB cable. Installs the newest build from the CHIRP website, plus the updater.",
   "need": "A Pi with the desktop, a programming cable, and a radio that CHIRP supports",
@@ -421,6 +433,7 @@
  {
   "id": "chirp-updater",
   "name": "CHIRP updater",
+  "version": "1.0",
   "group": "Radio and automation",
   "what": "Checks the CHIRP website, compares it with the version you have, and installs the latest .whl file if it is newer.",
   "need": "CHIRP. If it is missing, this installs it",
@@ -436,6 +449,7 @@
  {
   "id": "node-red",
   "name": "Node-RED",
+  "version": "1.0",
   "group": "Radio and automation",
   "what": "Build bigger automations by joining blocks in a web page: schedules, weather, messages, smart home devices.",
   "need": "Any Pi, with 1 GB of memory or more",
