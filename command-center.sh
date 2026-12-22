@@ -124,7 +124,7 @@ printf 'PASSWORD=%s\nPORT=8081\n' "$password" > "/etc/pi-library/$id.env"
 chmod 600 "/etc/pi-library/$id.env"
 
 install_service "Command center" no-pins <<'PYTHON'
-import base64, glob, hmac, json, os, shutil, signal, socket, subprocess, sys, threading, time
+import base64, glob, hmac, json, os, shutil, signal, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Bad(Exception): """A mistake to explain to the person using the page."""
@@ -151,19 +151,31 @@ def save(path, config):
     os.replace(path + ".new", path)
 
 CPU = os.environ.get("CPU_SENSOR", "/sys/class/thermal/thermal_zone0/temp")
-projects_seen = (0, [])
+UNITS, CGROUPS, OWN_CGROUP = "/etc/systemd/system", "/sys/fs/cgroup", "/proc/self/cgroup"
+
+def has_processes(group):
+    """Whether systemd's control group for a service has anything running in it."""
+    for root in (CGROUPS, CGROUPS + "/systemd", CGROUPS + "/unified"):
+        try:
+            with open(f"{root}/{group}/cgroup.procs") as f:
+                if f.read().strip(): return True
+        except OSError: pass
+    return False
 
 def library_projects():
-    """The library's background projects on this Pi, and whether each is running. Checked twice a minute."""
-    global projects_seen
-    if time.monotonic() > projects_seen[0]:
-        found = []
-        for path in sorted(glob.glob("/etc/systemd/system/pi-*.service")):
-            unit = os.path.basename(path)
-            up = subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
-            found.append({"name": unit[3:-8].replace("-", " ").capitalize(), "running": up})
-        projects_seen = (time.monotonic() + 30, found)
-    return projects_seen[1]
+    """The library's background projects on this Pi, and whether each is running.
+
+    This reads the kernel's own records. Asking systemctl can fail for a service with
+    limited rights like this one, and a failed question must not look like a stopped project.
+    """
+    try:
+        with open(OWN_CGROUP) as f: own = [line.strip().split(":", 2)[2].lstrip("/") for line in f]
+    except (OSError, IndexError): own = []
+    own = next((g for g in own if g.endswith(".service")), None)
+    # This program is running, so if even its own record can't be found, nothing here can be trusted.
+    if not own or not has_processes(own): return []
+    names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
+    return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
 def system():
     memory = {k: int(v.split()[0]) for k, v in (line.split(":") for line in open("/proc/meminfo"))}
