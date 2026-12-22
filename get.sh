@@ -17,9 +17,9 @@ fi
 exec bash "$library/menu.sh"
 COMMAND
 
-if ! command -v whiptail >/dev/null || ! command -v curl >/dev/null; then
+if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
   sudo apt-get update -q
-  sudo apt-get install -y -q whiptail curl
+  sudo apt-get install -y -q python3 curl
 fi
 sudo install -m 755 "$work/pi-library" /usr/local/bin/pi-library
 echo "Installed. Open the library any time by typing: pi-library"

@@ -2,13 +2,24 @@
 # CHIRP: program ham radios from the Pi, over a USB programming cable.
 # Run it on the Pi from your normal account:  bash chirp.sh
 # It also installs the updater, which you run later with:  chirp-update
+# Remove both:  bash chirp.sh --uninstall
 set -euo pipefail
 
 say()  { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
 
-say "Checking this Pi"
 [ "$(id -u)" -ne 0 ] || fail "run this from your normal account, without sudo. It asks for your password when needed."
+
+if [ "${1:-}" = --uninstall ]; then
+  say "Removing CHIRP"
+  pipx uninstall chirp 2>/dev/null || true
+  if dpkg -s chirp >/dev/null 2>&1; then sudo apt-get purge -y -q chirp; fi
+  rm -f "$HOME/.local/bin/chirp-update" "$HOME"/.local/share/applications/chirp*pi-library.desktop
+  say "Removed. Radio files you saved are still where you put them."
+  exit 0
+fi
+
+say "Checking this Pi"
 command -v apt-get >/dev/null || fail "this needs Raspberry Pi OS, or another Debian-based system."
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"

@@ -1,0 +1,451 @@
+[
+ {
+  "id": "control-panel",
+  "name": "Control panel",
+  "group": "Pins and sensors",
+  "what": "A web page for your phone with switches, fan speeds, live sensor readings and automatic rules, such as: when the garage goes above 85°F, turn the fan on.",
+  "need": "Any Pi with free pins",
+  "time": "About 5 minutes",
+  "after": "Open the address it prints in Safari. Add devices and rules on that page, with no code.",
+  "installed": "/opt/pi-library/control-panel.py",
+  "ask": [],
+  "wires": [
+   [
+    "GPIO 17",
+    "Relay board IN",
+    "signal"
+   ],
+   [
+    "GPIO 4",
+    "DS18B20 data, plus a 4.7k resistor to 3.3V",
+    "signal"
+   ],
+   [
+    "3.3V",
+    "DS18B20 power",
+    "3v3"
+   ],
+   [
+    "5V",
+    "Relay board VCC",
+    "5v"
+   ],
+   [
+    "GND",
+    "Relay and sensor GND",
+    "gnd"
+   ]
+  ],
+  "parts": "Relay board, DS18B20 temperature sensor, motor driver, motion sensor or door switch, in any mix",
+  "note": "This is an example with one relay and one sensor. You choose the pins on the page.",
+  "warn": ""
+ },
+ {
+  "id": "command-center",
+  "name": "Command center",
+  "group": "Pins and sensors",
+  "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, and the health of each Pi.",
+  "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
+  "time": "About 10 minutes on a Pi 3",
+  "after": "Open the address it prints on your phone and add each Pi with its address and control panel password. Restart this Pi and the dashboard fills its screen.",
+  "installed": "/opt/pi-library/command-center.py",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "It needs no pins, so it works on a Pi whose screen covers them.",
+  "warn": ""
+ },
+ {
+  "id": "cooling-fan",
+  "name": "Cooling fan",
+  "group": "Pins and sensors",
+  "what": "Speeds a fan up and down with the Pi's own temperature, or just switches it on and off.",
+  "need": "Any Pi with free pins. A Pi 5 fan on the FAN connector already does this by itself",
+  "time": "About 5 minutes",
+  "after": "Nothing to do. Run it again to change the temperatures.",
+  "installed": "/opt/pi-library/cooling-fan.py",
+  "ask": [
+   {
+    "label": "GPIO pin",
+    "default": "18"
+   },
+   {
+    "label": "Start the fan at (°C)",
+    "default": "55"
+   },
+   {
+    "label": "Full speed at (°C)",
+    "default": "75"
+   },
+   {
+    "label": "Control",
+    "default": "speed",
+    "choices": [
+     "speed",
+     "switch"
+    ]
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 18",
+    "Motor driver or MOSFET signal",
+    "signal"
+   ],
+   [
+    "5V",
+    "Driver power in",
+    "5v"
+   ],
+   [
+    "GND",
+    "Driver GND",
+    "gnd"
+   ]
+  ],
+  "parts": "5V fan and a motor driver or MOSFET board that accepts 3.3V signals",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "temperature-alert",
+  "name": "Temperature alert",
+  "group": "Pins and sensors",
+  "what": "Sends your phone an alert when a room, freezer or fish tank gets too hot or too cold.",
+  "need": "Any Pi with free pins and internet",
+  "time": "About 5 minutes",
+  "after": "Get the free ntfy app and subscribe to the private topic it prints. Restart the Pi once.",
+  "installed": "/opt/pi-library/temperature-alert.py",
+  "ask": [
+   {
+    "label": "Lowest temperature",
+    "default": "35"
+   },
+   {
+    "label": "Highest temperature",
+    "default": "90"
+   },
+   {
+    "label": "Unit",
+    "default": "F",
+    "choices": [
+     "F",
+     "C"
+    ]
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 4",
+    "DS18B20 data, plus a 4.7k resistor to 3.3V",
+    "signal"
+   ],
+   [
+    "3.3V",
+    "DS18B20 power",
+    "3v3"
+   ],
+   [
+    "GND",
+    "DS18B20 GND",
+    "gnd"
+   ]
+  ],
+  "parts": "DS18B20 sensor (the waterproof kind suits tanks and freezers) and a 4.7k resistor",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "door-alert",
+  "name": "Door alert",
+  "group": "Pins and sensors",
+  "what": "Sends your phone an alert when a door or window opens, and again if it is left open.",
+  "need": "Any Pi with free pins and internet",
+  "time": "About 5 minutes",
+  "after": "Get the free ntfy app and subscribe to the private topic it prints.",
+  "installed": "/opt/pi-library/door-alert.py",
+  "ask": [
+   {
+    "label": "GPIO pin",
+    "default": "24"
+   },
+   {
+    "label": "Alert again after it is open for (minutes)",
+    "default": "10"
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 24",
+    "Magnetic switch, either wire",
+    "signal"
+   ],
+   [
+    "GND",
+    "Magnetic switch, other wire",
+    "gnd"
+   ]
+  ],
+  "parts": "Magnetic door switch",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "motion-light",
+  "name": "Motion light",
+  "group": "Pins and sensors",
+  "what": "Turns a light on when someone walks by, then off a few minutes later.",
+  "need": "Any Pi with free pins",
+  "time": "About 5 minutes",
+  "after": "Walk past the sensor. Most need a minute to settle after power-up.",
+  "installed": "/opt/pi-library/motion-light.py",
+  "ask": [
+   {
+    "label": "Motion sensor pin",
+    "default": "17"
+   },
+   {
+    "label": "Light pin",
+    "default": "27"
+   },
+   {
+    "label": "Minutes to stay on",
+    "default": "2"
+   },
+   {
+    "label": "Relay turns on when the pin is",
+    "default": "high",
+    "choices": [
+     "high",
+     "low"
+    ]
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 17",
+    "PIR sensor OUT",
+    "signal"
+   ],
+   [
+    "GPIO 27",
+    "Relay board IN",
+    "signal"
+   ],
+   [
+    "5V",
+    "PIR and relay VCC",
+    "5v"
+   ],
+   [
+    "GND",
+    "PIR and relay GND",
+    "gnd"
+   ]
+  ],
+  "parts": "HC-SR501 PIR motion sensor and a relay board",
+  "note": "",
+  "warn": "Check that your sensor's OUT pin gives 3.3V. More than that damages the Pi."
+ },
+ {
+  "id": "plant-waterer",
+  "name": "Plant waterer",
+  "group": "Pins and sensors",
+  "what": "Checks the soil and runs a small pump when it is dry, with limits on how long and how often it waters.",
+  "need": "Any Pi with free pins",
+  "time": "About 5 minutes",
+  "after": "Test with the pump in a cup of water. Stay nearby for the first few days.",
+  "installed": "/opt/pi-library/plant-waterer.py",
+  "ask": [
+   {
+    "label": "Soil sensor pin",
+    "default": "22"
+   },
+   {
+    "label": "Pump pin",
+    "default": "23"
+   },
+   {
+    "label": "Seconds of watering",
+    "default": "5"
+   },
+   {
+    "label": "Hours between waterings",
+    "default": "6"
+   },
+   {
+    "label": "Relay turns on when the pin is",
+    "default": "high",
+    "choices": [
+     "high",
+     "low"
+    ]
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 22",
+    "Soil sensor DO",
+    "signal"
+   ],
+   [
+    "GPIO 23",
+    "Relay board IN",
+    "signal"
+   ],
+   [
+    "3.3V",
+    "Soil sensor VCC",
+    "3v3"
+   ],
+   [
+    "5V",
+    "Relay board VCC",
+    "5v"
+   ],
+   [
+    "GND",
+    "Sensor and relay GND",
+    "gnd"
+   ]
+  ],
+  "parts": "Soil sensor with a digital output, relay board, and a small pump with its own power supply",
+  "note": "",
+  "warn": "Keep the Pi and the relay well away from the water, and above it."
+ },
+ {
+  "id": "power-button",
+  "name": "Power button",
+  "group": "Pins and sensors",
+  "what": "Adds a button that shuts the Pi down safely, so you don't have to pull the plug.",
+  "need": "A Pi 4 or older. A Pi 5 already has its own button",
+  "time": "About 5 minutes",
+  "after": "Hold the button for 2 seconds to shut down. On GPIO 3, press it again to start.",
+  "installed": "/opt/pi-library/power-button.py",
+  "ask": [
+   {
+    "label": "GPIO pin",
+    "default": "3"
+   },
+   {
+    "label": "Seconds to hold",
+    "default": "2"
+   }
+  ],
+  "wires": [
+   [
+    "GPIO 3",
+    "Button, either leg",
+    "signal"
+   ],
+   [
+    "GND",
+    "Button, other leg",
+    "gnd"
+   ]
+  ],
+  "parts": "Any push button",
+  "note": "GPIO 3 is also used by some add-on boards and screens. Pick another pin if yours needs it.",
+  "warn": ""
+ },
+ {
+  "id": "pi-hole",
+  "name": "Pi-hole",
+  "group": "Home and media",
+  "what": "Blocks ads and trackers for every phone, tablet and computer on your Wi-Fi. It does not block YouTube ads.",
+  "need": "Any Pi that stays on, and access to your router's settings",
+  "time": "About 15 minutes",
+  "after": "In your router, reserve the Pi's address and set it as the DNS server. The installer prints the address and password.",
+  "installed": "/usr/local/bin/pihole",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": "If you remove it, set your router's DNS back right away. Your devices have no internet until you do."
+ },
+ {
+  "id": "shared-drive",
+  "name": "Shared drive",
+  "group": "Home and media",
+  "what": "A folder on the Pi that opens in the Files app on iPhone and iPad, and on Mac and Windows.",
+  "need": "Any Pi. A USB disk is optional",
+  "time": "About 5 minutes",
+  "after": "In Files, tap Browse, the ... button, then Connect to Server. The installer prints the address, name and password.",
+  "installed": "/etc/samba/pi-library.conf",
+  "ask": [
+   {
+    "label": "USB disk folder, such as /media/pi/MyDisk (leave empty for a new folder)",
+    "default": ""
+   }
+  ],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "airplay-speaker",
+  "name": "AirPlay speaker",
+  "group": "Home and media",
+  "what": "Turns wired speakers into an AirPlay speaker, so an iPhone or iPad can play music through them.",
+  "need": "Speakers. A Pi 3 has a headphone jack. A Pi 5 needs a USB sound card or HDMI",
+  "time": "About 5 minutes",
+  "after": "Play something, tap the AirPlay button and choose your speaker.",
+  "installed": "/usr/bin/shairport-sync",
+  "ask": [
+   {
+    "label": "Speaker name",
+    "default": "Pi Speaker"
+   }
+  ],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "chirp",
+  "name": "CHIRP",
+  "group": "Radio and automation",
+  "what": "Programs ham radios over a USB cable. Installs the newest build from the CHIRP website, plus the updater.",
+  "need": "A Pi with the desktop, a programming cable, and a radio that CHIRP supports",
+  "time": "About 10 minutes",
+  "after": "Restart the Pi once. Then open CHIRP from the desktop menu and download from your radio before changing anything.",
+  "installed": "~/.local/bin/chirp:/usr/bin/chirpw",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "chirp-updater",
+  "name": "CHIRP updater",
+  "group": "Radio and automation",
+  "what": "Checks the CHIRP website, compares it with the version you have, and installs the latest .whl file if it is newer.",
+  "need": "CHIRP. If it is missing, this installs it",
+  "time": "A few minutes",
+  "after": "CHIRP's own installer adds this too, as the command chirp-update and a menu item.",
+  "installed": "",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": ""
+ },
+ {
+  "id": "node-red",
+  "name": "Node-RED",
+  "group": "Radio and automation",
+  "what": "Build bigger automations by joining blocks in a web page: schedules, weather, messages, smart home devices.",
+  "need": "Any Pi, with 1 GB of memory or more",
+  "time": "10 to 20 minutes on a Pi 3",
+  "after": "Open the address it prints. To control pins, the Control panel is the easier choice.",
+  "installed": "/lib/systemd/system/nodered.service",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "",
+  "warn": ""
+ }
+]

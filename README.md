@@ -4,12 +4,29 @@ Installers for Raspberry Pi projects. On the Pi, run:
 
     curl -fsSL https://raw.githubusercontent.com/danijuan4/pi-project-library/main/get.sh | bash
 
-Then type `pi-library` any time to open the menu.
+Then type `pi-library` any time to open the menu. To remove a project, use the menu or run its script with `--uninstall`.
 
-- **Pi-hole** (`pi-hole.sh`): Blocks ads and trackers for every device on your Wi-Fi.
-- **CHIRP** (`chirp.sh`): Program ham radios from the Pi, over a USB programming cable.
-- **CHIRP updater** (`chirp-updater.sh`): Looks on the CHIRP website for a newer build and installs it.
-- **Shared drive** (`shared-drive.sh`): A folder on the Pi that opens in the Files app on iPhone and iPad.
-- **AirPlay speaker** (`airplay-speaker.sh`): Play music from an iPhone or iPad through speakers on the Pi.
+## Pins and sensors
+
+- **Control panel** (`control-panel.sh`): A web page for your phone with switches, fan speeds, live sensor readings and automatic rules, such as: when the garage goes above 85°F, turn the fan on.
+- **Command center** (`command-center.sh`): A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, and the health of each Pi.
+- **Cooling fan** (`cooling-fan.sh`): Speeds a fan up and down with the Pi's own temperature, or just switches it on and off.
+- **Temperature alert** (`temperature-alert.sh`): Sends your phone an alert when a room, freezer or fish tank gets too hot or too cold.
+- **Door alert** (`door-alert.sh`): Sends your phone an alert when a door or window opens, and again if it is left open.
+- **Motion light** (`motion-light.sh`): Turns a light on when someone walks by, then off a few minutes later.
+- **Plant waterer** (`plant-waterer.sh`): Checks the soil and runs a small pump when it is dry, with limits on how long and how often it waters.
+- **Power button** (`power-button.sh`): Adds a button that shuts the Pi down safely, so you don't have to pull the plug.
+
+## Home and media
+
+- **Pi-hole** (`pi-hole.sh`): Blocks ads and trackers for every phone, tablet and computer on your Wi-Fi. It does not block YouTube ads.
+- **Shared drive** (`shared-drive.sh`): A folder on the Pi that opens in the Files app on iPhone and iPad, and on Mac and Windows.
+- **AirPlay speaker** (`airplay-speaker.sh`): Turns wired speakers into an AirPlay speaker, so an iPhone or iPad can play music through them.
+
+## Radio and automation
+
+- **CHIRP** (`chirp.sh`): Programs ham radios over a USB cable. Installs the newest build from the CHIRP website, plus the updater.
+- **CHIRP updater** (`chirp-updater.sh`): Checks the CHIRP website, compares it with the version you have, and installs the latest .whl file if it is newer.
+- **Node-RED** (`node-red.sh`): Build bigger automations by joining blocks in a web page: schedules, weather, messages, smart home devices.
 
 Written for Raspberry Pi OS. Not yet run on a real Pi, so read a script before you run it.

@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Control panel: a web page for switches, fan speeds, sensors and automatic rules.
+# Run it on the Pi:  bash control-panel.sh
+# Remove it:         bash control-panel.sh --uninstall
+set -euo pipefail
+id=control-panel
+
+say()  { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
+need_pi_os() { command -v apt-get >/dev/null || fail "this needs Raspberry Pi OS, or another Debian-based system."; }
+
+# Installs packages. The first one belongs to this project, so remember whether
+# it was already here: uninstalling must not take away something you had before.
+add_packages() {
+  install -d -m 755 /etc/pi-library
+  if [ ! -e "/etc/pi-library/$id.package" ]; then
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; then
+      echo keep > "/etc/pi-library/$id.package"
+    else
+      echo remove > "/etc/pi-library/$id.package"
+    fi
+  fi
+  apt-get update -q
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+}
+remove_package() {
+  if [ "$(cat "/etc/pi-library/$id.package" 2>/dev/null)" = keep ]; then
+    echo "Leaving $1 in place, because it was on this Pi before."
+  else
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "$1"
+  fi
+  rm -f "/etc/pi-library/$id.package"
+}
+# Checks that something is a usable GPIO number, then prints it.
+gpio() {
+  case "$1" in [2-9]|1[0-9]|2[0-7]) echo "$1" ;; *) fail "\"$1\" is not a usable pin. Give a GPIO number from 2 to 27." ;; esac
+}
+number() {
+  [[ "$1" =~ ^-?[0-9]{1,4}(\.[0-9]+)?$ ]] || fail "\"$1\" is not a number."
+  echo "$1"
+}
+high_or_low() {
+  case "$1" in high|low) echo "$1" ;; *) fail "the relay setting must be high or low." ;; esac
+}
+
+# Reads the program from standard input and runs it as a background service.
+# Settings come from /etc/pi-library/<project>.env.
+install_service() {
+  local user_lines="DynamicUser=yes"
+  if [ "${2:-}" = root ]; then
+    user_lines="User=root"
+  elif [ "${2:-}" != no-pins ]; then
+    getent group gpio >/dev/null || fail "this system has no GPIO access group. Use Raspberry Pi OS."
+    user_lines="$user_lines
+SupplementaryGroups=gpio"
+  fi
+  install -d -m 755 /opt/pi-library
+  cat > "/opt/pi-library/$id.py"
+  cat > "/etc/systemd/system/pi-$id.service" <<UNIT
+[Unit]
+Description=$1
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/pi-library/$id.env
+Environment=GPIOZERO_PIN_FACTORY=lgpio PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/pi-library/$id.py
+$user_lines
+RuntimeDirectory=pi-$id
+WorkingDirectory=/run/pi-$id
+StateDirectory=pi-$id
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable "pi-$id"
+  systemctl restart "pi-$id"
+  say "Checking that it is running"
+  sleep 4
+  if ! systemctl is-active --quiet "pi-$id"; then
+    journalctl -u "pi-$id" -n 12 --no-pager || true
+    systemctl disable --now "pi-$id" || true
+    fail "it did not start. The lines above say why. \"GPIO busy\" means another project uses that pin."
+  fi
+}
+remove_service() {
+  systemctl disable --now "pi-$id" 2>/dev/null || true
+  rm -f "/etc/systemd/system/pi-$id.service" "/opt/pi-library/$id.py" "/etc/pi-library/$id.env" "/etc/pi-library/$id.package"
+  rm -rf "/var/lib/private/pi-$id" "/var/lib/pi-$id"
+  systemctl daemon-reload
+}
+
+# Phone alerts go through ntfy.sh, a free service. The topic is a long random name,
+# because anyone who knows it can read the alerts. Running this again keeps it.
+alert_topic() {
+  local old
+  old=$(sed -n 's/^TOPIC=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
+  echo "${old:-pi-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')}"
+}
+alert_help() {
+  cat <<HELP
+To get the alerts on an iPhone or iPad:
+  1. Install the free app "ntfy" from the App Store.
+  2. Tap +, and subscribe to this topic:  $1
+Keep that name private. Anyone who has it can read your alerts.
+HELP
+}
+
+# DS18B20 sensors use the Pi's 1-Wire feature on GPIO 4. It starts at the next restart.
+enable_onewire() {
+  if compgen -G '/sys/bus/w1/devices/w1_bus_master*' >/dev/null; then return 0; fi
+  command -v raspi-config >/dev/null || fail "could not turn on 1-Wire, because raspi-config is missing. Use Raspberry Pi OS."
+  raspi-config nonint do_onewire 0
+  restart_needed=yes
+}
+
+[ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
+if [ "${1:-}" = --uninstall ]; then
+  say "Removing it, with its devices and rules"
+  remove_service
+  say "Removed. The pins are free for something else."
+  exit 0
+fi
+
+say "Installing the control panel"
+need_pi_os
+add_packages python3-gpiozero python3-lgpio
+restart_needed=no
+enable_onewire
+password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
+password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
+printf 'PASSWORD=%s\nPORT=8080\n' "$password" > "/etc/pi-library/$id.env"
+chmod 600 "/etc/pi-library/$id.env"
+
+install_service "Control panel" <<'PYTHON'
+import base64, glob, hmac, json, os, shutil, signal, socket, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Bad(Exception): """A mistake to explain to the person using the page."""
+
+def text(value, what):
+    value = str(value or "").strip()[:40]
+    if not value: raise Bad(f"Give the {what} a name.")
+    return value
+
+def num(value, low, high, what):
+    try: value = float(value)
+    except (TypeError, ValueError): raise Bad(f"{what} must be a number.")
+    if not low <= value <= high: raise Bad(f"{what} must be between {low:g} and {high:g}.")
+    return value
+
+def load(path, config):
+    try:
+        with open(path) as f: config.update(json.load(f))
+    except FileNotFoundError: pass
+
+def save(path, config):
+    with open(path + ".new", "w") as f:
+        json.dump(config, f, indent=1); f.flush(); os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+CPU = os.environ.get("CPU_SENSOR", "/sys/class/thermal/thermal_zone0/temp")
+projects_seen = (0, [])
+
+def library_projects():
+    """The library's background projects on this Pi, and whether each is running. Checked twice a minute."""
+    global projects_seen
+    if time.monotonic() > projects_seen[0]:
+        found = []
+        for path in sorted(glob.glob("/etc/systemd/system/pi-*.service")):
+            unit = os.path.basename(path)
+            up = subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+            found.append({"name": unit[3:-8].replace("-", " ").capitalize(), "running": up})
+        projects_seen = (time.monotonic() + 30, found)
+    return projects_seen[1]
+
+def system():
+    memory = {k: int(v.split()[0]) for k, v in (line.split(":") for line in open("/proc/meminfo"))}
+    disk = shutil.disk_usage("/")
+    try: chip = int(open(CPU).read()) / 1000
+    except (OSError, ValueError): chip = None
+    return {"host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
+            "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects()}
+
+class Handler(BaseHTTPRequestHandler):
+    def allowed(self):
+        # The Pi's own screen needs no password. Checking the name as well as the address
+        # stops a web page elsewhere from pretending to be it.
+        if self.client_address[0] == "127.0.0.1" and self.headers.get("Host", "") == f"localhost:{self.server.server_port}": return True
+        wanted = "Basic " + base64.b64encode(("pi:" + os.environ["PASSWORD"]).encode()).decode()
+        if hmac.compare_digest(self.headers.get("Authorization", "").encode(), wanted.encode()): return True
+        self.reply(401, "text/plain", b"Password needed", {"WWW-Authenticate": 'Basic realm="Pi"'})
+        return False
+
+    def reply(self, code, kind, body, extra={}):
+        self.send_response(code)
+        for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store", **extra}.items(): self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, code, value): self.reply(code, "application/json", json.dumps(value).encode())
+
+    def do_GET(self):
+        if not self.allowed(): return
+        if self.path == "/": self.reply(200, "text/html; charset=utf-8", self.server.page.encode())
+        elif self.path == "/state":
+            self.json(200, self.server.state())
+        else: self.reply(404, "text/plain", b"Not found")
+
+    def do_POST(self):
+        if not self.allowed(): return
+        # Other websites cannot send this header, so they cannot flip switches through your browser.
+        if self.headers.get("X-Panel") != "1": return self.reply(403, "text/plain", b"Forbidden")
+        action = self.server.actions.get(self.path.lstrip("/"))
+        if not action: return self.reply(404, "text/plain", b"Not found")
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= size <= 10000: raise Bad("That request is too large.")
+            q = json.loads(self.rfile.read(size) or b"{}")
+            if not isinstance(q, dict): raise ValueError
+            action(q)
+            self.json(200, self.server.state())
+        except Bad as error: self.json(400, {"error": str(error)})
+        except (ValueError, TypeError, KeyError, AttributeError): self.json(400, {"error": "That request was not understood."})
+
+    def log_message(self, *_): pass
+
+def serve(page, state, actions):
+    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
+    server.page, server.state, server.actions = page, state, actions
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
+    server.serve_forever()
+import collections
+from gpiozero import DigitalInputDevice, DigitalOutputDevice, PWMOutputDevice
+
+SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "panel.json")
+W1 = os.environ.get("W1_DIR", "/sys/bus/w1/devices")
+OUTPUTS, INPUTS = ("switch", "speed"), ("contact", "motion")
+KINDS = OUTPUTS + INPUTS + ("temperature",)
+
+lock = threading.RLock()
+config = {"devices": [], "rules": [], "unit": "F", "next": 1}
+live = {}       # device id -> {"io": gpiozero device, "value": ..., "error": ...}
+met = {}        # rule id -> whether its condition was true at the last check
+off_at = {}     # device id -> time when a rule's "for N minutes" ends
+history = collections.defaultdict(lambda: collections.deque(maxlen=288))  # 24 hours, every 5 minutes
+
+def device(i):
+    for d in config["devices"]:
+        if d["id"] == i: return d
+    raise Bad("That device no longer exists.")
+
+def open_device(d):
+    entry = live[d["id"]] = {"io": None, "value": None, "error": None}
+    try:
+        high = d.get("relay") != "low"
+        if d["kind"] == "switch": entry["io"] = DigitalOutputDevice(d["pin"], active_high=high)
+        elif d["kind"] == "speed": entry["io"] = PWMOutputDevice(d["pin"])
+        elif d["kind"] == "contact": entry["io"] = DigitalInputDevice(d["pin"], pull_up=True, bounce_time=0.05)
+        elif d["kind"] == "motion": entry["io"] = DigitalInputDevice(d["pin"])
+    except Exception as error:  # gpiozero and lgpio raise many different types
+        entry["error"] = f"GPIO {d['pin']} could not be opened. Another project may be using it. ({error})"
+    refresh(d)
+
+def read_temperature(source):
+    path = CPU if source == "cpu" else os.path.join(W1, source, "temperature")
+    try:
+        with open(path) as f: value = int(f.read()) / 1000
+    except (OSError, ValueError): return None
+    return None if value == 85 and source != "cpu" else value
+
+def refresh(d):
+    entry = live[d["id"]]
+    if d["kind"] == "temperature": value = read_temperature(d["source"])
+    elif entry["io"] is None: value = None
+    else: value = round(entry["io"].value * 100)
+    # A contact switch reads active while it is closed; people care about "open".
+    if d["kind"] == "contact" and value is not None: value = 0 if value else 100
+    with lock: entry["value"] = value
+
+def set_output(i, value):
+    d = device(i)
+    if d["kind"] not in OUTPUTS: raise Bad("Only switches and speeds can be set.")
+    io = live[i]["io"]
+    if io is None: raise Bad(live[i]["error"])
+    io.value = (1 if value else 0) if d["kind"] == "switch" else value / 100
+    refresh(d)
+
+def is_met(rule, now):
+    """True or False, or None when a sensor has no reading."""
+    when = rule["when"]
+    if when["type"] == "time": return time.strftime("%H:%M", now) == when["at"]
+    value = live[when["device"]]["value"]
+    if value is None: return None
+    if when["type"] == "state": return bool(value) == when["on"]
+    # Stay true until half a degree past the limit, so a wobbling reading does not repeat the rule.
+    slack = 0.5 if met.get(rule["id"]) else 0
+    return value > when["limit"] - slack if when["type"] == "above" else value < when["limit"] + slack
+
+def check_rules():
+    now = time.localtime()
+    for rule in config["rules"]:
+        result = is_met(rule, now)
+        if result is None: continue
+        if result and not met.get(rule["id"], False):
+            then = rule["then"]
+            try: set_output(then["device"], then["value"])
+            except Bad as error: print("rule skipped:", error, flush=True)
+            else:
+                off_at.pop(then["device"], None)
+                if then["minutes"] and then["value"]: off_at[then["device"]] = time.monotonic() + then["minutes"] * 60
+        met[rule["id"]] = result
+        # While a motion or door rule stays true, its countdown starts over.
+        then = rule["then"]
+        if result and rule["when"]["type"] == "state" and then["device"] in off_at:
+            off_at[then["device"]] = time.monotonic() + then["minutes"] * 60
+    for i in [i for i, end in off_at.items() if time.monotonic() >= end]:
+        del off_at[i]
+        try: set_output(i, 0)
+        except Bad as error: print("timer skipped:", error, flush=True)
+
+def loop():
+    last_temps = last_history = -1e9
+    while True:
+        clock = time.monotonic()
+        temps = clock - last_temps >= 10
+        for d in list(config["devices"]):
+            if d["id"] in live and (temps or d["kind"] != "temperature"): refresh(d)  # sensors are slow: read outside the lock
+        if temps: last_temps = clock
+        with lock:
+            try: check_rules()
+            except Exception as error: print("rules:", repr(error), flush=True)
+            if clock - last_history >= 300:
+                last_history = clock
+                for d in config["devices"]:
+                    if d["kind"] == "temperature" and live[d["id"]]["value"] is not None:
+                        history[d["id"]].append(round(live[d["id"]]["value"], 1))
+        time.sleep(0.25)
+
+# ---- requests from the page ----
+
+def add_device(q):
+    if q.get("kind") not in KINDS: raise Bad("Choose what kind of device it is.")
+    d = {"id": config["next"], "name": text(q.get("name"), "device"), "kind": q["kind"]}
+    if d["kind"] == "temperature":
+        if q.get("source") not in sources(): raise Bad("That sensor was not found.")
+        d["source"] = q["source"]
+    else:
+        d["pin"] = int(num(q.get("pin"), 2, 27, "The GPIO number"))
+        if any(o.get("pin") == d["pin"] for o in config["devices"]): raise Bad(f"GPIO {d['pin']} is already used here.")
+        d["relay"] = "low" if q.get("relay") == "low" else "high"
+    open_device(d)
+    if live[d["id"]]["error"]: raise Bad(live.pop(d["id"])["error"])
+    config["next"] += 1
+    config["devices"].append(d)
+
+def remove_device(q):
+    d = device(q.get("id"))
+    entry = live.pop(d["id"])
+    if entry["io"]: entry["io"].close()
+    off_at.pop(d["id"], None); history.pop(d["id"], None)
+    config["devices"].remove(d)
+    config["rules"] = [r for r in config["rules"] if d["id"] not in (r["when"].get("device"), r["then"]["device"])]
+
+def add_rule(q):
+    kind, then = q.get("type"), q.get("then") or {}
+    if kind == "time":
+        try: when = {"type": "time", "at": time.strftime("%H:%M", time.strptime(str(q.get("at")), "%H:%M"))}
+        except ValueError: raise Bad("Choose a time.")
+    elif kind in ("above", "below"):
+        if device(q.get("device"))["kind"] != "temperature": raise Bad("Choose a temperature sensor.")
+        limit = num(q.get("limit"), -100, 300, "The temperature")
+        when = {"type": kind, "device": q["device"], "limit": (limit - 32) * 5 / 9 if config["unit"] == "F" else limit}
+    elif kind == "state":
+        if device(q.get("device"))["kind"] not in INPUTS: raise Bad("Choose a door or motion sensor.")
+        when = {"type": "state", "device": q["device"], "on": bool(q.get("on"))}
+    else: raise Bad("Choose when the rule runs.")
+    if device(then.get("device"))["kind"] not in OUTPUTS: raise Bad("Choose a switch or speed to control.")
+    config["rules"].append({"id": config["next"], "when": when, "then": {
+        "device": then["device"], "value": num(then.get("value"), 0, 100, "The setting"),
+        "minutes": num(then.get("minutes") or 0, 0, 1440, "The minutes")}})
+    config["next"] += 1
+
+def remove_rule(q):
+    config["rules"] = [r for r in config["rules"] if r["id"] != q.get("id")]
+    met.pop(q.get("id"), None)
+
+def set_value(q):
+    value = num(q.get("value"), 0, 100, "The setting")
+    set_output(q.get("id"), value)
+    off_at.pop(q.get("id"), None)
+
+def set_unit(q): config["unit"] = "C" if q.get("unit") == "C" else "F"
+
+def locked(action, keep=True):
+    """Run a page action safely alongside the rules, and save what it changed."""
+    def run(q):
+        with lock:
+            action(q)
+            if keep: save(SAVE, config)
+    return run
+
+ACTIONS = {"add-device": locked(add_device), "remove-device": locked(remove_device), "add-rule": locked(add_rule),
+           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit)}
+
+def sources():
+    return ["cpu"] + sorted(os.path.basename(p) for p in glob.glob(os.path.join(W1, "28-*")))
+
+def state():
+    info = system()
+    with lock: return {"system": info, "unit": config["unit"], "rules": config["rules"], "sources": sources(), "time": time.strftime("%H:%M"),
+            "devices": [{**d, "value": live[d["id"]]["value"], "error": live[d["id"]]["error"],
+                         "history": list(history[d["id"]]) if d["kind"] == "temperature" else []} for d in config["devices"]]}
+
+PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes"><title>Pi control panel</title><style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1c0a12);--ink:light-dark(#26060f,#ffeaf0);--soft:light-dark(#6b4450,#d3a9b6);--tint:light-dark(#fdeff3,#2f141f);--red:light-dark(#b8143f,#ff7d9d);--on:light-dark(#fff,#2a0611);--off:light-dark(#d9bcc5,#5d3443)}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+header{background:#a80f38;color:#fff;padding:18px max(4vw,16px);display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:26px;margin:0}h2{font-size:22px;margin:28px 0 12px}h3{font-size:18px;margin:0;overflow-wrap:anywhere}
+main{padding:0 max(4vw,16px) 40px;max-width:1100px;margin:auto}
+#devices{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:12px}
+.tile{background:var(--tint);border-radius:10px;padding:16px;display:grid;gap:10px;align-content:start}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}.big{font-size:34px;font-weight:700;line-height:1}.soft{color:var(--soft);font-size:15px}
+button,select,input{font:inherit;min-height:44px;border-radius:8px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%}
+button{cursor:pointer;background:var(--red);border-color:var(--red);color:var(--on);font-weight:600}button.quiet{flex:none;background:none;color:var(--red);width:auto}
+.toggle{width:76px;height:44px;border-radius:22px;border:0;background:var(--off);position:relative;padding:0;flex:none}.toggle::after{content:"";position:absolute;left:5px;top:5px;width:34px;height:34px;border-radius:50%;background:#fff}.toggle[aria-checked=true]{background:var(--red)}.toggle[aria-checked=true]::after{left:37px}
+input[type=range]{padding:0;accent-color:var(--red);border:0;background:none}svg{width:100%;height:44px;display:block}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:12px;align-items:end}label{display:grid;gap:4px;font-size:15px}
+.rule{padding:10px 0;border-bottom:1px solid var(--off)}#msg{color:var(--red);font-weight:600;min-height:1.5em;margin:8px 0}[hidden]{display:none!important}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}details{margin-top:12px}summary{cursor:pointer;color:var(--red);font-weight:600;padding:10px 0}
+</style></head><body><header><h1>Pi control panel</h1><button id="unit" style="width:auto;background:#fff;color:#7d0a29;border:0"></button></header><main>
+<p id="msg" role="status"></p><div id="devices"></div>
+<details id="addD"><summary>Add a device</summary><form id="fd"><label>Name<input name="name" maxlength="40" placeholder="Desk fan" required></label>
+<label>What it is<select name="kind"><option value="switch">Switch (relay, light, on or off fan)</option><option value="speed">Speed or brightness (motor driver, LED)</option><option value="temperature">Temperature sensor</option><option value="motion">Motion sensor</option><option value="contact">Door switch or button</option></select></label>
+<label data-for="pin">GPIO number<select name="pin"></select></label><label data-for="relay">Turns on when the pin is<select name="relay"><option value="high">High (most devices)</option><option value="low">Low (many relay boards)</option></select></label>
+<label data-for="source">Sensor<select name="source"></select></label><button>Add device</button></form></details>
+<section id="rulesBox"><h2>Automatic rules</h2><div id="rules"></div>
+<details id="addR"><summary>Add a rule</summary><form id="fr"><label>When<select name="type"><option value="time">It is a certain time</option><option value="above">A temperature goes above</option><option value="below">A temperature goes below</option><option value="state">A sensor changes</option></select></label>
+<label data-r="time">Time<input name="at" type="time" value="19:00"></label><label data-r="above below">Sensor<select name="temp"></select></label><label data-r="above below">Limit<input name="limit" type="number" step="0.5" value="80"></label>
+<label data-r="state">Sensor<select name="sensor"></select></label><label data-r="state">Changes to<select name="on"><option value="1">Open, or movement</option><option value="">Closed, or no movement</option></select></label>
+<label>Then set<select name="target"></select></label><label>To<select name="value"><option value="100">On, or full speed</option><option value="75">75%</option><option value="50">50%</option><option value="25">25%</option><option value="0">Off</option></select></label>
+<label>Off again after (minutes)<input name="minutes" type="number" min="0" max="1440" value="0" placeholder="0 = stay"></label><button>Add rule</button></form></details></section></main><script>
+"use strict";
+const $=i=>document.getElementById(i),fd=$("fd"),fr=$("fr");let S,busy=false;
+const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
+const temp=c=>c==null?"No reading":(S.unit=="F"?c*9/5+32:c).toFixed(1)+"\u00b0"+S.unit;
+const name=i=>(S.devices.find(d=>d.id==i)||{}).name||"?";
+async function call(path,body){busy=true;try{const r=await fetch(location.origin+"/"+path,body?{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify(body)}:{}),j=await r.json();
+ if(!r.ok)throw Error(j.error);S=j;$("msg").textContent="";draw();return true}catch(e){$("msg").textContent=e instanceof TypeError?"The Pi is not answering.":e.message;return false}finally{busy=false}}
+function line(h){if(h.length<2)return"";const lo=Math.min(...h),hi=Math.max(...h),r=Math.max(hi-lo,1),ns="http://www.w3.org/2000/svg",s=document.createElementNS(ns,"svg"),p=document.createElementNS(ns,"polyline");
+ s.setAttribute("viewBox","0 0 200 44");s.setAttribute("preserveAspectRatio","none");s.setAttribute("aria-hidden","true");p.setAttribute("points",h.map((v,i)=>i/(h.length-1)*200+","+(40-(v-lo)/r*36)).join(" "));p.setAttribute("fill","none");p.setAttribute("stroke","var(--red)");p.setAttribute("stroke-width","2");p.setAttribute("vector-effect","non-scaling-stroke");s.append(p);return s}
+function tile(d){const t=el("div",{className:"tile"}),v=d.value,rm=el("button",{className:"quiet",textContent:"Remove"});let armed=false;
+ rm.onclick=()=>{if(armed)return call("remove-device",{id:d.id});armed=true;rm.textContent="Tap again to remove";hold=Date.now()+4000};
+ if(d.kind=="switch"){const b=el("button",{className:"toggle",onclick:()=>call("set",{id:d.id,value:v?0:100})});b.setAttribute("role","switch");b.setAttribute("aria-checked",!!v);b.setAttribute("aria-label",d.name);t.append(el("div",{className:"row"},el("h3",{textContent:d.name}),b))}
+ else if(d.kind=="speed"){const n=el("span",{className:"big",textContent:v+"%"}),r=el("input",{type:"range",min:0,max:100,step:5,value:v,oninput(){n.textContent=this.value+"%";hold=Date.now()+4000},onchange(){hold=0;call("set",{id:d.id,value:+this.value})}});r.setAttribute("aria-label",d.name);t.append(el("div",{className:"row"},el("h3",{textContent:d.name}),n),r)}
+ else{const words={temperature:temp(v),motion:v==null?"No reading":v?"Movement":"Quiet",contact:v==null?"No reading":v?"Open":"Closed"};t.append(el("h3",{textContent:d.name}),el("span",{className:"big",textContent:words[d.kind]}));if(d.kind=="temperature")t.append(line(d.history))}
+ t.append(el("div",{className:"row"},el("span",{className:"soft",textContent:d.error||(d.pin?"GPIO "+d.pin:d.source=="cpu"?"The Pi's own chip":d.source)}),rm));return t}
+function say(r){const w=r.when,t=r.then,set=t.value==0?"turn off "+name(t.device):t.value==100?"turn on "+name(t.device):"set "+name(t.device)+" to "+t.value+"%";
+ const d=S.devices.find(d=>d.id==w.device)||{},when=w.type=="time"?"At "+w.at:w.type=="state"?"When "+d.name+(d.kind=="motion"?(w.on?" sees movement":" goes quiet"):(w.on?" opens":" closes")):"When "+d.name+" goes "+w.type+" "+temp(w.limit);
+ return when+", "+set+(t.minutes&&t.value?" for "+t.minutes+" minutes":"")+"."}
+const fill=(s,list)=>{const k=JSON.stringify(list);if(s.dataset.k==k)return;const old=s.value;s.dataset.k=k;s.replaceChildren(...list.map(([v,t])=>el("option",{value:v,textContent:t})));if(list.some(([v])=>v==old))s.value=old};
+let hold=0;
+function draw(){$("unit").textContent="Show \u00b0"+(S.unit=="F"?"C":"F");
+ if(Date.now()>hold){const f=document.activeElement?.getAttribute?.("aria-label");$("devices").replaceChildren(...S.devices.map(tile));if(f)[...$("devices").querySelectorAll("[aria-label]")].find(e=>e.getAttribute("aria-label")==f)?.focus()}
+ if(!S.devices.length){$("devices").replaceChildren(el("p",{textContent:"Nothing here yet. Add your first device below. The Pi's own chip temperature needs no wiring, so it is a good first try."}));if(!S.seen){$("addD").open=true}}
+ $("rules").replaceChildren(...(S.rules.length?S.rules.map(r=>el("div",{className:"row rule"},el("span",{textContent:say(r)}),el("button",{className:"quiet",textContent:"Remove",onclick:()=>call("remove-rule",{id:r.id})}))):[el("p",{className:"soft",textContent:"No rules yet. For example: when Garage goes above 85\u00b0F, turn on Desk fan."})]));
+ const used=S.devices.map(d=>d.pin),pick=k=>S.devices.filter(d=>k.includes(d.kind)).map(d=>[d.id,d.name]);
+ fill(fd.pin,Array.from({length:26},(_,i)=>i+2).filter(p=>!used.includes(p)).map(p=>[p,"GPIO "+p+(p==4?" (temperature sensors)":p<4?" (also used by add-on boards)":"")]));
+ fill(fd.source,S.sources.map(s=>[s,s=="cpu"?"The Pi's own chip":s]));fill(fr.temp,pick(["temperature"]));fill(fr.sensor,pick(["motion","contact"]));fill(fr.target,pick(["switch","speed"]))}
+function shape(){const k=fd.kind.value;for(const l of fd.querySelectorAll("[data-for]"))l.hidden={pin:k=="temperature",relay:k!="switch",source:k!="temperature"}[l.dataset.for];for(const l of fr.querySelectorAll("[data-r]"))l.hidden=!l.dataset.r.split(" ").includes(fr.type.value)}
+fd.kind.onchange=fr.type.onchange=shape;fd.pin.value="17";shape();
+$("unit").onclick=()=>call("unit",{unit:S.unit=="F"?"C":"F"});
+fd.onsubmit=async e=>{e.preventDefault();if(await call("add-device",Object.fromEntries(new FormData(fd)))){fd.name.value="";$("addD").open=false}};
+fr.onsubmit=async e=>{e.preventDefault();const t=fr.type.value;if(await call("add-rule",{type:t,at:fr.at.value,device:+(t=="state"?fr.sensor:fr.temp).value,limit:fr.limit.value,on:!!fr.on.value,then:{device:+fr.target.value,value:fr.value.value,minutes:fr.minutes.value}}))$("addR").open=false};
+call("state");setInterval(()=>{if(!busy&&!document.hidden)call("state")},2000);
+</script></body></html>
+"""
+
+def main():
+    load(SAVE, config)
+    for d in config["devices"]: open_device(d)
+    threading.Thread(target=loop, daemon=True).start()
+    serve(PAGE, state, ACTIONS)
+
+if __name__ == "__main__": main()
+PYTHON
+
+cat <<DONE
+
+The control panel is running. Open it in Safari on your iPhone or iPad:
+
+  Address     http://$(hostname).local:8080
+  Or          http://$(hostname -I | awk '{print $1}'):8080
+  Name        pi
+  Password    $password
+
+Tip: in Safari, tap Share, then Add to Home Screen.
+DONE
+if [ "$restart_needed" = yes ]; then printf '\nTo use DS18B20 temperature sensors, restart the Pi once:  sudo reboot\n'; fi

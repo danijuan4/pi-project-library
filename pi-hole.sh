@@ -1,20 +1,56 @@
 #!/usr/bin/env bash
 # Pi-hole: blocks ads and trackers for every device on your Wi-Fi.
 # Run it on the Pi:  bash pi-hole.sh
+# Remove it:         bash pi-hole.sh --uninstall
 set -euo pipefail
 
 BLOCKLIST="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
 INSTALLER="https://raw.githubusercontent.com/pi-hole/pi-hole/master/automated%20install/basic-install.sh"
 
+id=pi-hole
 say()  { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
+need_pi_os() { command -v apt-get >/dev/null || fail "this needs Raspberry Pi OS, or another Debian-based system."; }
+
+# Installs packages. The first one belongs to this project, so remember whether
+# it was already here: uninstalling must not take away something you had before.
+add_packages() {
+  install -d -m 755 /etc/pi-library
+  if [ ! -e "/etc/pi-library/$id.package" ]; then
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; then
+      echo keep > "/etc/pi-library/$id.package"
+    else
+      echo remove > "/etc/pi-library/$id.package"
+    fi
+  fi
+  apt-get update -q
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+}
+remove_package() {
+  if [ "$(cat "/etc/pi-library/$id.package" 2>/dev/null)" = keep ]; then
+    echo "Leaving $1 in place, because it was on this Pi before."
+  else
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "$1"
+  fi
+  rm -f "/etc/pi-library/$id.package"
+}
 
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo bash "$0" "$@"
 fi
 
+if [ "${1:-}" = --uninstall ]; then
+  command -v pihole >/dev/null || fail "Pi-hole is not installed."
+  say "Removing Pi-hole"
+  yes | pihole uninstall || true
+  if command -v pihole >/dev/null; then fail "Pi-hole is still here. The lines above say why."; fi
+  rm -rf /etc/pihole
+  say "Removed. Set your router's DNS back to automatic now, or your devices will have no internet."
+  exit 0
+fi
+
 say "Checking this Pi"
-command -v apt-get >/dev/null || fail "this needs Raspberry Pi OS, or another Debian-based system."
+need_pi_os
 if command -v pihole >/dev/null; then
   say "Pi-hole is already installed. To update it, run: sudo pihole -up"
   exit 0
