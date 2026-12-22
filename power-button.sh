@@ -43,16 +43,31 @@ high_or_low() {
   case "$1" in high|low) echo "$1" ;; *) fail "the relay setting must be high or low." ;; esac
 }
 
+# Prints the group that may use the pins: gpio on Raspberry Pi OS, dialout on Ubuntu.
+pin_group() {
+  local group
+  compgen -G '/dev/gpiochip*' >/dev/null || fail "this computer has no pins that Linux can use."
+  group=$(stat -c %G /dev/gpiochip* | grep -vx -e root -e UNKNOWN | sort -u | head -n1 || true)
+  if [ -z "$group" ]; then  # only root may use them here, so set up a group
+    group=gpio
+    getent group gpio >/dev/null || groupadd --system gpio
+    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' > /etc/udev/rules.d/60-pi-library-gpio.rules
+    udevadm control --reload
+    udevadm trigger --settle --subsystem-match=gpio
+  fi
+  echo "$group"
+}
+
 # Reads the program from standard input and runs it as a background service.
 # Settings come from /etc/pi-library/<project>.env.
 install_service() {
-  local user_lines="DynamicUser=yes"
+  local group user_lines="DynamicUser=yes"
   if [ "${2:-}" = root ]; then
     user_lines="User=root"
   elif [ "${2:-}" != no-pins ]; then
-    getent group gpio >/dev/null || fail "this system has no GPIO access group. Use Raspberry Pi OS."
+    group=$(pin_group)
     user_lines="$user_lines
-SupplementaryGroups=gpio"
+SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
   cat > "/opt/pi-library/$id.py"
@@ -128,6 +143,32 @@ printf 'PIN=%s\nHOLD=%s\n' "$pin" "$hold" > "/etc/pi-library/$id.env"
 
 install_service "Power button" root <<'PYTHON'
 import os, signal, sys, time, urllib.request
+
+def use_header_pins():
+    """Point gpiozero at the chip behind the 40-pin header.
+
+    gpiozero 2.0.1 always expects chip 4 on a Pi 5, but newer kernels, such as Ubuntu's,
+    number it 0. The header's chip is the one whose label starts with "pinctrl-".
+    """
+    import glob, lgpio
+    from gpiozero import Device
+    from gpiozero.pins.lgpio import LGPIOFactory, LGPIOPin
+    from gpiozero.pins.local import LocalPiFactory
+    refused = None
+    for number in sorted({int(path[len("/dev/gpiochip"):]) for path in glob.glob("/dev/gpiochip[0-9]*")}):
+        try: handle = lgpio.gpiochip_open(number)
+        except lgpio.error as error: refused = error; continue
+        if lgpio.gpio_get_chip_info(handle)[3].startswith("pinctrl-"):
+            class HeaderFactory(LGPIOFactory):
+                def __init__(self):
+                    LocalPiFactory.__init__(self)
+                    self._handle, self._chip, self.pin_class = handle, number, LGPIOPin
+            Device.pin_factory = HeaderFactory()
+            return
+        lgpio.gpiochip_close(handle)
+    sys.exit(f"The Pi's pins could not be opened ({refused or 'no pin chip was found'}).")
+
+if os.environ.get("GPIOZERO_PIN_FACTORY") == "lgpio": use_header_pins()
 
 def setting(name): return os.environ[name]
 

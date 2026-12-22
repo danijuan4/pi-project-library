@@ -31,16 +31,31 @@ remove_package() {
   fi
   rm -f "/etc/pi-library/$id.package"
 }
+# Prints the group that may use the pins: gpio on Raspberry Pi OS, dialout on Ubuntu.
+pin_group() {
+  local group
+  compgen -G '/dev/gpiochip*' >/dev/null || fail "this computer has no pins that Linux can use."
+  group=$(stat -c %G /dev/gpiochip* | grep -vx -e root -e UNKNOWN | sort -u | head -n1 || true)
+  if [ -z "$group" ]; then  # only root may use them here, so set up a group
+    group=gpio
+    getent group gpio >/dev/null || groupadd --system gpio
+    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' > /etc/udev/rules.d/60-pi-library-gpio.rules
+    udevadm control --reload
+    udevadm trigger --settle --subsystem-match=gpio
+  fi
+  echo "$group"
+}
+
 # Reads the program from standard input and runs it as a background service.
 # Settings come from /etc/pi-library/<project>.env.
 install_service() {
-  local user_lines="DynamicUser=yes"
+  local group user_lines="DynamicUser=yes"
   if [ "${2:-}" = root ]; then
     user_lines="User=root"
   elif [ "${2:-}" != no-pins ]; then
-    getent group gpio >/dev/null || fail "this system has no GPIO access group. Use Raspberry Pi OS."
+    group=$(pin_group)
     user_lines="$user_lines
-SupplementaryGroups=gpio"
+SupplementaryGroups=$group"
   fi
   install -d -m 755 /opt/pi-library
   cat > "/opt/pi-library/$id.py"
@@ -102,7 +117,7 @@ fi
 
 say "Installing the command center"
 need_pi_os
-add_packages python3 curl
+add_packages python3 curl avahi-daemon
 password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
 password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
 printf 'PASSWORD=%s\nPORT=8081\n' "$password" > "/etc/pi-library/$id.env"

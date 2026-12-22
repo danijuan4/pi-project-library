@@ -29,4 +29,4 @@ Then type `pi-library` any time to open the menu. To remove a project, use the m
 - **CHIRP updater** (`chirp-updater.sh`): Checks the CHIRP website, compares it with the version you have, and installs the latest .whl file if it is newer.
 - **Node-RED** (`node-red.sh`): Build bigger automations by joining blocks in a web page: schedules, weather, messages, smart home devices.
 
-Written for Raspberry Pi OS. Not yet run on a real Pi, so read a script before you run it.
+Written for Raspberry Pi OS and Ubuntu for Raspberry Pi. Most have not been run on a real Pi yet, so read a script before you run it.
