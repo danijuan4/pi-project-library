@@ -151,9 +151,10 @@ enable_onewire() {
   restart_needed=yes
 }
 
-# Lets this project start a system update. The project itself has no rights to change
-# the system: it can only knock on a socket, and systemd then runs one fixed script.
+# Lets this project start a system update or a reboot. The project itself has no rights to
+# change the system: it can only knock on a socket, and systemd then runs one fixed script.
 updater_units=/etc/systemd/system/pilibrary-update
+reboot_units=/etc/systemd/system/pilibrary-reboot
 install_updater() {
   getent group pi-library >/dev/null || groupadd --system pi-library
   install -d -m 755 /opt/pi-library
@@ -193,6 +194,20 @@ if [ -e /run/reboot-required ] || grep -qE '^Setting up (linux-image|raspi-firmw
 fi
 ended="done"
 UPDATE
+  cat > /opt/pi-library/system-reboot.sh <<'REBOOT'
+#!/usr/bin/env bash
+# Restarts this Pi, unless software is being installed. It takes no input, and
+# answers whoever asked with "ok" or the reason it will not.
+set -uo pipefail
+exec 9>> "${UPDATE_DIR:-/run/pi-library-update}/lock"
+flock -n 9 || { echo "An update is running. Reboot when it has finished."; exit 0; }
+# apt and dpkg hold this lock, so it also covers updates started somewhere else.
+python3 -c 'import fcntl; fcntl.lockf(open("/var/lib/dpkg/lock-frontend", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null ||
+  { echo "This Pi is installing software. Try again in a few minutes."; exit 0; }
+echo ok
+sleep 1  # lets the answer reach the screen first
+exec systemctl reboot
+REBOOT
   cat > "$updater_units.socket" <<'UNIT'
 [Unit]
 Description=Starts a system update for the Pi project library
@@ -219,15 +234,43 @@ StandardOutput=journal
 RuntimeDirectory=pi-library-update
 RuntimeDirectoryPreserve=yes
 UNIT
+  cat > "$reboot_units.socket" <<'UNIT'
+[Unit]
+Description=Reboots this Pi for the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-reboot.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > "$reboot_units@.service" <<'UNIT'
+[Unit]
+Description=Reboot started from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/system-reboot.sh
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeDirectory=pi-library-update
+RuntimeDirectoryPreserve=yes
+UNIT
   systemctl daemon-reload
-  systemctl enable pilibrary-update.socket
-  systemctl restart pilibrary-update.socket
+  systemctl enable pilibrary-update.socket pilibrary-reboot.socket
+  systemctl restart pilibrary-update.socket pilibrary-reboot.socket
 }
 # Control panel and Command center share the updater, so the last one out removes it.
 remove_updater() {
   if [ -e /opt/pi-library/control-panel.py ] || [ -e /opt/pi-library/command-center.py ]; then return 0; fi
-  systemctl disable --now pilibrary-update.socket 2>/dev/null || true
-  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh
+  systemctl disable --now pilibrary-update.socket pilibrary-reboot.socket 2>/dev/null || true
+  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh \
+    "$reboot_units.socket" "$reboot_units@.service" /opt/pi-library/system-reboot.sh
   systemctl daemon-reload
 }
 
@@ -305,6 +348,7 @@ def library_projects():
     names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
     return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
+REBOOT_SOCKET = "/run/pi-library-reboot.sock"
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -347,6 +391,14 @@ def start_update(_):
     except OSError as error: raise Bad(f"The updater could not be started ({error.strerror or error}).")
     update_asked = time.monotonic()
 
+def start_reboot(_):
+    if not os.path.exists(REBOOT_SOCKET): raise Bad("Install this project again from the menu to turn on rebooting.")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4); s.connect(REBOOT_SOCKET); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"The reboot could not be started ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "The reboot could not be started.")
+
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
     try:
@@ -360,7 +412,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET)}
 
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
@@ -607,7 +659,7 @@ def locked(action, keep=True):
     return run
 
 ACTIONS = {"add-device": locked(add_device), "remove-device": locked(remove_device), "add-rule": locked(add_rule),
-           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update}
+           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update, "reboot": start_reboot}
 
 def sources():
     return ["cpu"] + sorted(os.path.basename(p) for p in glob.glob(os.path.join(W1, "28-*")))

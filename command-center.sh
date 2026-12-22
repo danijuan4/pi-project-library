@@ -99,9 +99,10 @@ remove_service() {
   systemctl daemon-reload
 }
 
-# Lets this project start a system update. The project itself has no rights to change
-# the system: it can only knock on a socket, and systemd then runs one fixed script.
+# Lets this project start a system update or a reboot. The project itself has no rights to
+# change the system: it can only knock on a socket, and systemd then runs one fixed script.
 updater_units=/etc/systemd/system/pilibrary-update
+reboot_units=/etc/systemd/system/pilibrary-reboot
 install_updater() {
   getent group pi-library >/dev/null || groupadd --system pi-library
   install -d -m 755 /opt/pi-library
@@ -141,6 +142,20 @@ if [ -e /run/reboot-required ] || grep -qE '^Setting up (linux-image|raspi-firmw
 fi
 ended="done"
 UPDATE
+  cat > /opt/pi-library/system-reboot.sh <<'REBOOT'
+#!/usr/bin/env bash
+# Restarts this Pi, unless software is being installed. It takes no input, and
+# answers whoever asked with "ok" or the reason it will not.
+set -uo pipefail
+exec 9>> "${UPDATE_DIR:-/run/pi-library-update}/lock"
+flock -n 9 || { echo "An update is running. Reboot when it has finished."; exit 0; }
+# apt and dpkg hold this lock, so it also covers updates started somewhere else.
+python3 -c 'import fcntl; fcntl.lockf(open("/var/lib/dpkg/lock-frontend", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null ||
+  { echo "This Pi is installing software. Try again in a few minutes."; exit 0; }
+echo ok
+sleep 1  # lets the answer reach the screen first
+exec systemctl reboot
+REBOOT
   cat > "$updater_units.socket" <<'UNIT'
 [Unit]
 Description=Starts a system update for the Pi project library
@@ -167,15 +182,43 @@ StandardOutput=journal
 RuntimeDirectory=pi-library-update
 RuntimeDirectoryPreserve=yes
 UNIT
+  cat > "$reboot_units.socket" <<'UNIT'
+[Unit]
+Description=Reboots this Pi for the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-reboot.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > "$reboot_units@.service" <<'UNIT'
+[Unit]
+Description=Reboot started from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/system-reboot.sh
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeDirectory=pi-library-update
+RuntimeDirectoryPreserve=yes
+UNIT
   systemctl daemon-reload
-  systemctl enable pilibrary-update.socket
-  systemctl restart pilibrary-update.socket
+  systemctl enable pilibrary-update.socket pilibrary-reboot.socket
+  systemctl restart pilibrary-update.socket pilibrary-reboot.socket
 }
 # Control panel and Command center share the updater, so the last one out removes it.
 remove_updater() {
   if [ -e /opt/pi-library/control-panel.py ] || [ -e /opt/pi-library/command-center.py ]; then return 0; fi
-  systemctl disable --now pilibrary-update.socket 2>/dev/null || true
-  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh
+  systemctl disable --now pilibrary-update.socket pilibrary-reboot.socket 2>/dev/null || true
+  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh \
+    "$reboot_units.socket" "$reboot_units@.service" /opt/pi-library/system-reboot.sh
   systemctl daemon-reload
 }
 
@@ -261,6 +304,7 @@ def library_projects():
     names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
     return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
+REBOOT_SOCKET = "/run/pi-library-reboot.sock"
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -303,6 +347,14 @@ def start_update(_):
     except OSError as error: raise Bad(f"The updater could not be started ({error.strerror or error}).")
     update_asked = time.monotonic()
 
+def start_reboot(_):
+    if not os.path.exists(REBOOT_SOCKET): raise Bad("Install this project again from the menu to turn on rebooting.")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4); s.connect(REBOOT_SOCKET); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"The reboot could not be started ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "The reboot could not be started.")
+
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
     try:
@@ -316,7 +368,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET)}
 
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
@@ -371,7 +423,9 @@ import urllib.error, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
-config = {"pis": [], "next": 1}
+config = {"pis": [], "next": 1, "updates": {}}  # updates: Pi id -> how its last update went
+rebooting = {}  # Pi id -> (when it was asked, how long it had been on)
+running = set()  # Pi ids with an update going on
 seen = {}  # Pi id -> {"state": its panel's last answer, "error": ...}
 
 def ask(pi, path, body=None):
@@ -390,11 +444,38 @@ def ask(pi, path, body=None):
     if not isinstance(value, dict) or "devices" not in value or "system" not in value: raise Bad("That is not a control panel, or it needs updating.")
     return value
 
+def remember(pi_id, system):
+    """Keep how the last update went, because a Pi forgets it when it restarts."""
+    now, key = system.get("update"), str(pi_id)
+    if not now or now["state"] == "idle": return
+    with lock:
+        if now["state"] == "running": running.add(key); return
+        # The day is only certain when the update was seen running from here.
+        day = time.strftime("%Y-%m-%d") if key in running else None
+        if day is None and config["updates"].get(key, {}).get("text") == now["text"]: return
+        running.discard(key)
+        config["updates"][key] = {"state": now["state"], "text": now["text"], "day": day}
+        try: save(SAVE, config)
+        except OSError as error: print("could not save:", error, flush=True)
+
+def with_last_update(pi_id, system):
+    now, last = system.get("update"), config["updates"].get(str(pi_id))
+    if not now or now["state"] == "running": return system
+    if not last: words, how = "No system update from here yet", "idle"
+    else:
+        day = last["day"] and time.strptime(last["day"], "%Y-%m-%d")
+        when = "" if not day else " today" if last["day"] == time.strftime("%Y-%m-%d") else time.strftime(" on %B ", day) + str(day.tm_mday)
+        how = last["state"]
+        words = last["text"].replace("Update failed", "Last update failed" + when, 1) if how == "failed" else f"Last update{when}: {last['text']}"
+    return {**system, "update": {**now, "state": how, "text": words}}
+
 def look(pi):
     try: result = {"state": ask(pi, "state"), "error": None}
     except Bad as error: result = {"state": None, "error": str(error)}
     with lock:
-        if pi in config["pis"]: seen[pi["id"]] = result
+        if pi in config["pis"]:
+            seen[pi["id"]] = result
+            if result["state"]: remember(pi["id"], result["state"]["system"])
 
 def watch(pi):
     """Each Pi has its own watcher, so one that is off does not slow down the rest."""
@@ -420,7 +501,7 @@ def add_pi(q):
 def remove_pi(q):
     with lock:
         config["pis"] = [p for p in config["pis"] if p["id"] != q.get("id")]
-        seen.pop(q.get("id"), None); save(SAVE, config)
+        seen.pop(q.get("id"), None); rebooting.pop(q.get("id"), None); config["updates"].pop(str(q.get("id")), None); save(SAVE, config)
 
 def set_value(q):
     with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
@@ -435,10 +516,31 @@ def update_pi(q):
     answer = ask(pi, "update", {})
     with lock: seen[pi["id"]] = {"state": answer, "error": None}
 
+def reboot_pi(q):
+    if q.get("pi") == 0: return start_reboot(q)
+    with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
+    if not pi: raise Bad("That Pi is no longer here.")
+    answer = ask(pi, "reboot", {})
+    with lock: rebooting[pi["id"]] = (time.monotonic(), answer["system"]["up"])
+
+def still_rebooting(pi_id, now):
+    """From the tap until the Pi answers again. Gives up if it never went off, or stays off."""
+    if pi_id not in rebooting: return False
+    asked, was_on = rebooting[pi_id]
+    waited = time.monotonic() - asked
+    back = now["state"] and (now["state"]["system"]["up"] < was_on or waited > 45)
+    if back or waited > 300: del rebooting[pi_id]; return False
+    return True
+
 def state():
     own = system()
-    with lock: return {"system": own, "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
-        "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], **seen.get(p["id"], {"state": None, "error": "Connecting..."})} for p in config["pis"]]}
+    remember(0, own)
+    def shown(p):
+        now = seen.get(p["id"], {"state": None, "error": "Connecting..."})
+        if still_rebooting(p["id"], now): return {"state": None, "error": "Rebooting. This takes a minute or two."}
+        return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
+    with lock: return {"system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+        "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
 :root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d}
@@ -449,7 +551,7 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
-.on .btn{background:#e02a5c}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
+.on .btn{background:#e02a5c}.acts{display:flex;gap:10px;flex-basis:100%}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
 </style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button></header><main><p id="msg" role="status"></p>
@@ -466,17 +568,19 @@ function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,va
  if(d.kind=="switch"){const b=el("button",{className:"tile",onclick:()=>set(v?0:100)},name,el("span",{className:"big",textContent:v==null?"--":v?"On":"Off"}));b.setAttribute("aria-pressed",!!v);return b}
  if(d.kind=="speed"){const step=n=>{const b=el("button",{className:"btn",textContent:n>0?"+":"\u2212",onclick:()=>set(Math.max(0,Math.min(100,(v||0)+n)))});b.setAttribute("aria-label",d.name+(n>0?" faster":" slower"));return b};return el("div",{className:"tile"+(v?" on":"")},name,el("div",{className:"steps"},step(-25),el("span",{className:"big",textContent:v==null?"--":v?v+"%":"Off"}),step(25)))}
  const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words}))}
-let armed={id:null,until:0};
-function updater(id,s){const up=s.update,out=[],b=el("button",{className:"btn small"}),sure=armed.id===id&&Date.now()<armed.until;
- if(!up)return id&&!("update"in s)?[el("span",{className:"stat",textContent:"Install Control panel again on this Pi to update it from here"})]:[];
- if(up.text)out.push(el("span",{className:up.state=="failed"?"hot":"stat",textContent:up.text}));if(up.restart)out.push(el("span",{className:"hot",textContent:"Restart this Pi to finish"}));if(up.state=="running")return out;
- b.textContent=sure?"Tap again to update":"Update system";b.setAttribute("aria-label",b.textContent+", "+(id?S.pis.find(p=>p.id==id).name:"this screen"));if(sure)b.classList.add("sure");
- b.onclick=()=>{if(sure){armed.id=null;shown="";call("update",{pi:id})}else{armed={id,until:Date.now()+5000};shown="";draw();setTimeout(()=>{shown="";draw()},5100)}};return[...out,b]}
+let armed={key:null,until:0};
+function sureButton(id,path,label,again){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(id?S.pis.find(p=>p.id==id).name:"this screen"));
+ b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
+function updater(id,s){const up=s.update,out=[];
+ if(up?.text)out.push(el("span",{className:up.state=="failed"?"hot":"stat",textContent:up.text}));if(up?.restart)out.push(el("span",{className:"hot",textContent:"Reboot to finish"}));if(up?.state=="running")return out;
+ if(id&&!("reboot"in s))out.push(el("span",{className:"stat",textContent:"Install Control panel again on this Pi to "+("update"in s?"reboot":"update and reboot")+" it from here"}));
+ const buttons=[];if(up)buttons.push(sureButton(id,"update","Update system","Tap again to update"));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap again to reboot"));
+ if(buttons.length)out.push(el("div",{className:"acts"},...buttons));return out}
 function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),bits=[["Chip "+temp(s.chip,u),s.chip>=75],["Memory "+s.memory+"%",s.memory>=90],["Busy "+s.load+"%",s.load>=95],["Storage "+s.disk+"%",s.disk>=90],["On for "+up(s.up),false]];
  if(down.length)bits.push(["Stopped: "+down.join(", "),true]);return el("div",{className:"pi"},el("h2",{textContent:name}),...bits.map(([t,h])=>el("span",{className:h?"hot":"stat",textContent:t})),...updater(id,s))}
 function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.update]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
-  u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));kids.push(p.state.devices.length?el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))):el("p",{className:"stat",style:"margin:4px",textContent:"No devices yet. Add them on this Pi's control panel."}))}
+  u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
  if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);
  $("list").replaceChildren(...S.pis.map(p=>{let armed=false;const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap again to remove"}});return el("div",{className:"row"},el("span",{textContent:p.name+" ("+p.address+")"}),b)}))}
@@ -489,7 +593,7 @@ call("state");setInterval(()=>{if(!busy)call("state")},2000);
 def main():
     load(SAVE, config)
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi})
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi})
 
 if __name__ == "__main__": main()
 PYTHON
