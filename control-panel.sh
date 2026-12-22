@@ -151,20 +151,64 @@ enable_onewire() {
   restart_needed=yes
 }
 
-# Lets this project start a system update or a reboot. The project itself has no rights to
-# change the system: it can only knock on a socket, and systemd then runs one fixed script.
-updater_units=/etc/systemd/system/pilibrary-update
-reboot_units=/etc/systemd/system/pilibrary-reboot
+# Lets this project start a system update, a reboot or its own update. The project itself has
+# no rights to change the system: it can only knock on a socket, and systemd then runs one
+# fixed script.
+root_script() {  # name; a new file each time, because the old one may be running
+  cat > "/opt/pi-library/$1.new"
+  mv "/opt/pi-library/$1.new" "/opt/pi-library/$1"
+}
+knock_socket() {  # name, what it does, the script and its fixed arguments
+  cat > "/etc/systemd/system/pilibrary-$1.socket" <<UNIT
+[Unit]
+Description=$2
+
+[Socket]
+ListenStream=/run/pi-library-$1.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > "/etc/systemd/system/pilibrary-$1@.service" <<UNIT
+[Unit]
+Description=$2
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/$3
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeDirectory=pi-library-update
+RuntimeDirectoryPreserve=yes
+UNIT
+  systemctl daemon-reload
+  systemctl enable "pilibrary-$1.socket"
+  # During an update from the screen, the sockets are in use and stay as they are.
+  if [ "${PI_LIBRARY_UPDATE:-}" = yes ]; then systemctl start "pilibrary-$1.socket"; else systemctl restart "pilibrary-$1.socket"; fi
+}
+remove_socket() {
+  systemctl disable --now "pilibrary-$1.socket" 2>/dev/null || true
+  rm -f "/etc/systemd/system/pilibrary-$1.socket" "/etc/systemd/system/pilibrary-$1@.service"
+}
 install_updater() {
   getent group pi-library >/dev/null || groupadd --system pi-library
   install -d -m 755 /opt/pi-library
-  cat > /opt/pi-library/system-update.sh <<'UPDATE'
+  root_script system-update.sh <<'UPDATE'
 #!/usr/bin/env bash
 # Updates this Pi, the same as: sudo apt-get update && sudo apt-get upgrade -y
-# It takes no input, so whoever starts it cannot make it do anything else.
+# It takes no input, so whoever starts it cannot make it do anything else. They get the
+# answer "ok" or the reason it will not run.
 set -uo pipefail
 dir="${UPDATE_DIR:-/run/pi-library-update}"
 log="$dir/log"
+
+exec 9>> "$dir/lock"
+flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
 
 state() { echo "$1" > "$dir/state.new" && mv "$dir/state.new" "$dir/state"; }
 ended=failed
@@ -173,7 +217,8 @@ trap 'exit 1' TERM INT
 
 : > "$log"
 state running
-exec >> "$log" 2>&1
+echo ok
+exec > "$log" 2>&1
 
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 # Ubuntu's needrestart would restart the control panel, and switch things off, mid-update.
@@ -194,7 +239,7 @@ if [ -e /run/reboot-required ] || grep -qE '^Setting up (linux-image|raspi-firmw
 fi
 ended="done"
 UPDATE
-  cat > /opt/pi-library/system-reboot.sh <<'REBOOT'
+  root_script system-reboot.sh <<'REBOOT'
 #!/usr/bin/env bash
 # Restarts this Pi, unless software is being installed. It takes no input, and
 # answers whoever asked with "ok" or the reason it will not.
@@ -208,69 +253,102 @@ echo ok
 sleep 1  # lets the answer reach the screen first
 exec systemctl reboot
 REBOOT
-  cat > "$updater_units.socket" <<'UNIT'
-[Unit]
-Description=Starts a system update for the Pi project library
+  root_script library-update.sh <<'LIBRARY'
+#!/usr/bin/env bash
+# Updates one library project on this Pi, from the project's own GitHub repository.
+# systemd starts it with the project's name. Whoever asked can't choose anything, and
+# gets the answer "ok" or the reason it will not run.
+set -uo pipefail
+base="${PI_LIBRARY_URL:-https://raw.githubusercontent.com/danijuan4/pi-project-library/main}"
+dir="${UPDATE_DIR:-/run/pi-library-update}"
+backup=/var/lib/pi-library-backup
 
-[Socket]
-ListenStream=/run/pi-library-update.sock
-SocketGroup=pi-library
-SocketMode=0660
-Accept=yes
-MaxConnections=1
+state() { printf '%s\n' "$@" > "$dir/$id.state.new" && mv "$dir/$id.state.new" "$dir/$id.state"; }
+stop() { ended=("failed" "$1"); exit 1; }
+start_service() { systemctl daemon-reload; systemctl enable "pi-$id"; systemctl restart "pi-$id"; }
+run_installer() { bash "$1" < /dev/null 9>&-; }
 
-[Install]
-WantedBy=sockets.target
-UNIT
-  cat > "$updater_units@.service" <<'UNIT'
-[Unit]
-Description=System update started from the Pi project library
-CollectMode=inactive-or-failed
-
-[Service]
-ExecStart=/usr/bin/flock -n -o /run/pi-library-update/lock /bin/bash /opt/pi-library/system-update.sh
-StandardInput=null
-StandardOutput=journal
-RuntimeDirectory=pi-library-update
-RuntimeDirectoryPreserve=yes
-UNIT
-  cat > "$reboot_units.socket" <<'UNIT'
-[Unit]
-Description=Reboots this Pi for the Pi project library
-
-[Socket]
-ListenStream=/run/pi-library-reboot.sock
-SocketGroup=pi-library
-SocketMode=0660
-Accept=yes
-MaxConnections=1
-
-[Install]
-WantedBy=sockets.target
-UNIT
-  cat > "$reboot_units@.service" <<'UNIT'
-[Unit]
-Description=Reboot started from the Pi project library
-CollectMode=inactive-or-failed
-
-[Service]
-ExecStart=/bin/bash /opt/pi-library/system-reboot.sh
-StandardInput=null
-StandardOutput=socket
-StandardError=journal
-RuntimeDirectory=pi-library-update
-RuntimeDirectoryPreserve=yes
-UNIT
-  systemctl daemon-reload
-  systemctl enable pilibrary-update.socket pilibrary-reboot.socket
-  systemctl restart pilibrary-update.socket pilibrary-reboot.socket
+# Whether the program answers with real readings, not only whether it has started.
+healthy() {
+  local port try
+  port=$(sed -n 's/^PORT=//p' "/etc/pi-library/$id.env")
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if curl -fs --noproxy '*' --max-time 5 "http://localhost:$port/state" | grep -q '"system"'; then return 0; fi
+    sleep "${UPDATE_WAIT:-2}"
+  done
+  return 1
 }
-# Control panel and Command center share the updater, so the last one out removes it.
+
+kept_files() {
+  local file
+  for file in /opt/pi-library "/etc/pi-library/$id.env" "/etc/systemd/system/pi-$id.service" \
+    /etc/systemd/system/pilibrary-* "/var/lib/private/pi-$id"; do
+    if [ -e "$file" ]; then echo "${file#/}"; fi
+  done
+}
+
+main() {
+  id="$1"
+  exec 9>> "$dir/lock"
+  flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
+  state running
+  echo ok
+  ended=("failed" "it stopped early")
+  work=$(mktemp -d)
+  trap 'state "${ended[@]}"; rm -rf "$work"' EXIT
+  trap 'exit 1' TERM INT
+  rm -f "$dir/$id.log"
+  (umask 077; : > "$dir/$id.log")  # the installer prints the password
+  exec > "$dir/$id.log" 2>&1
+
+  curl -fsSL --retry 2 --max-time 60 "$base/$id.sh" -o "$work/$id.sh" ||
+    stop "it could not be downloaded. Check the internet connection"
+  # bash would run a file that was cut short, so its last line has to be there too.
+  if ! grep -qx "id=$id" "$work/$id.sh" || [ "$(tail -n 1 "$work/$id.sh")" != "# End of $id" ] || ! bash -n "$work/$id.sh"; then stop "the downloaded file is damaged. Try again later"; fi
+  if [ "$(sha256sum < "$work/$id.sh")" = "$(cat "/opt/pi-library/$id.version" 2>/dev/null)" ]; then
+    ended=("current"); exit 0
+  fi
+
+  rm -rf "$backup"
+  install -d -m 700 "$backup"
+  kept_files > "$work/list"
+  tar -C / -cpf "$backup/$id.tar" -T "$work/list" || stop "the working version could not be saved first. Is the storage full?"
+
+  export NEEDRESTART_SUSPEND=1 PI_LIBRARY_UPDATE=yes
+  SUDO_USER=$(cat "/etc/pi-library/$id.owner" 2>/dev/null || true)
+  export SUDO_USER
+  if run_installer "$work/$id.sh" && healthy; then
+    rm -rf "$backup"
+    ended=("done"); exit 0
+  fi
+
+  echo "Putting the previous version back."
+  tar -C / -xpf "$backup/$id.tar"
+  start_service
+  if healthy; then rm -rf "$backup"; stop "the new version did not work, so the previous one is back"; fi
+  stop "neither the new version nor the previous one starts. Install it again from the menu"
+}
+# A function is read in full before it runs, so replacing this file midway is safe.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; exit; fi
+LIBRARY
+  knock_socket update "System update, started from the Pi project library" system-update.sh
+  knock_socket reboot "Reboot, started from the Pi project library" system-reboot.sh
+  knock_socket "$id" "Update of $id, started from the Pi project library" "library-update.sh $id"
+}
+# Lets the next update see whether there is anything new.
+remember_version() {
+  rm -f "/opt/pi-library/$id.version"
+  if [ -f "$0" ]; then sha256sum < "$0" > "/opt/pi-library/$id.version"; fi
+}
+# Control panel and Command center share the scripts, so the last one out removes them.
 remove_updater() {
-  if [ -e /opt/pi-library/control-panel.py ] || [ -e /opt/pi-library/command-center.py ]; then return 0; fi
-  systemctl disable --now pilibrary-update.socket pilibrary-reboot.socket 2>/dev/null || true
-  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh \
-    "$reboot_units.socket" "$reboot_units@.service" /opt/pi-library/system-reboot.sh
+  remove_socket "$id"
+  rm -f "/opt/pi-library/$id.version" "/etc/pi-library/$id.owner"
+  if [ ! -e /opt/pi-library/control-panel.py ] && [ ! -e /opt/pi-library/command-center.py ]; then
+    remove_socket update
+    remove_socket reboot
+    rm -f /opt/pi-library/system-update.sh /opt/pi-library/system-reboot.sh /opt/pi-library/library-update.sh
+  fi
   systemctl daemon-reload
 }
 
@@ -285,7 +363,7 @@ fi
 
 say "Installing the control panel"
 need_pi_os
-add_packages python3-gpiozero python3-lgpio avahi-daemon
+add_packages python3-gpiozero python3-lgpio curl avahi-daemon
 restart_needed=no
 enable_onewire || echo "Carrying on without DS18B20 temperature sensors. Everything else works."
 password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
@@ -348,6 +426,7 @@ def library_projects():
     names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
     return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
+RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
@@ -380,24 +459,37 @@ def update_status():
     else: words = ""
     return {"state": state, "text": words, "restart": state != "running" and os.path.exists(UPDATE_DIR + "/restart")}
 
+def app_status():
+    """How this program's own update is going. None if it can't be updated from here."""
+    if not os.path.exists(RUN + f"/pi-library-{APP}.sock"): return None
+    name, path = APP.replace("-", " ").capitalize(), f"{UPDATE_DIR}/{APP}.state"
+    try:
+        with open(path) as f: how, *reason = f.read().splitlines()
+        when = os.path.getmtime(path)
+    except (OSError, ValueError): return {"name": name, "state": "idle", "text": ""}
+    age, clock = time.time() - when, time.strftime(" at %H:%M", time.localtime(when))
+    if how == "running": return {"name": name, "state": how, "text": f"Updating {name}"}
+    if how == "failed" and age < 86400: return {"name": name, "state": how, "text": f"{name} update failed{clock}: " + " ".join(reason)}
+    if how in ("done", "current") and age < 600: return {"name": name, "state": "done", "text": name + (" updated" if how == "done" else " is already up to date, checked") + clock}
+    return {"name": name, "state": "idle", "text": ""}
+
+def knock(path):
+    """Ask systemd to run one of the fixed scripts. It answers "ok" or why it will not."""
+    if not os.path.exists(path): raise Bad("Install this project again from the menu to turn this on.")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4); s.connect(path); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"It could not be started ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "This Pi is busy with another update.")
+
 def start_update(_):
     global update_asked
-    now = update_status()
-    if now is None: raise Bad("Install this project again from the menu to turn on updates.")
-    if now["state"] == "running": raise Bad("An update is already running.")
-    try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(5); s.connect(UPDATE_SOCKET)
-    except OSError as error: raise Bad(f"The updater could not be started ({error.strerror or error}).")
+    knock(UPDATE_SOCKET)
     update_asked = time.monotonic()
 
-def start_reboot(_):
-    if not os.path.exists(REBOOT_SOCKET): raise Bad("Install this project again from the menu to turn on rebooting.")
-    try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(4); s.connect(REBOOT_SOCKET); answer = s.recv(500).decode(errors="replace").strip()
-    except OSError as error: raise Bad(f"The reboot could not be started ({error.strerror or error}).")
-    if answer != "ok": raise Bad(answer or "The reboot could not be started.")
+def start_reboot(_): knock(REBOOT_SOCKET)
+
+def start_app_update(_): knock(RUN + f"/pi-library-{APP}.sock")
 
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
@@ -412,7 +504,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET)}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
@@ -463,6 +555,7 @@ def serve(page, state, actions):
     server.page, server.state, server.actions = page, lambda: {**state(), "version": version}, actions
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
+APP = "control-panel"
 import collections
 def use_header_pins():
     """Point gpiozero at the chip behind the 40-pin header.
@@ -659,7 +752,7 @@ def locked(action, keep=True):
     return run
 
 ACTIONS = {"add-device": locked(add_device), "remove-device": locked(remove_device), "add-rule": locked(add_rule),
-           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update, "reboot": start_reboot}
+           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update, "reboot": start_reboot, "update-app": start_app_update}
 
 def sources():
     return ["cpu"] + sorted(os.path.basename(p) for p in glob.glob(os.path.join(W1, "28-*")))
@@ -743,6 +836,7 @@ def main():
 
 if __name__ == "__main__": main()
 PYTHON
+remember_version
 
 cat <<DONE
 
@@ -756,3 +850,4 @@ The control panel is running. Open it in Safari on your iPhone or iPad:
 Tip: in Safari, tap Share, then Add to Home Screen.
 DONE
 if [ "$restart_needed" = yes ]; then printf '\nTo use DS18B20 temperature sensors, restart the Pi once:  sudo reboot\n'; fi
+# End of control-panel

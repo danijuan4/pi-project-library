@@ -44,7 +44,7 @@
   "id": "command-center",
   "name": "Command center",
   "group": "Pins and sensors",
-  "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update or reboot it.",
+  "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
   "time": "About 10 minutes on a Pi 3",
   "after": "Open the address it prints on your phone and add each Pi with its address and control panel password. Restart this Pi and the dashboard fills its screen.",

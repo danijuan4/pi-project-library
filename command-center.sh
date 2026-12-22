@@ -99,20 +99,64 @@ remove_service() {
   systemctl daemon-reload
 }
 
-# Lets this project start a system update or a reboot. The project itself has no rights to
-# change the system: it can only knock on a socket, and systemd then runs one fixed script.
-updater_units=/etc/systemd/system/pilibrary-update
-reboot_units=/etc/systemd/system/pilibrary-reboot
+# Lets this project start a system update, a reboot or its own update. The project itself has
+# no rights to change the system: it can only knock on a socket, and systemd then runs one
+# fixed script.
+root_script() {  # name; a new file each time, because the old one may be running
+  cat > "/opt/pi-library/$1.new"
+  mv "/opt/pi-library/$1.new" "/opt/pi-library/$1"
+}
+knock_socket() {  # name, what it does, the script and its fixed arguments
+  cat > "/etc/systemd/system/pilibrary-$1.socket" <<UNIT
+[Unit]
+Description=$2
+
+[Socket]
+ListenStream=/run/pi-library-$1.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > "/etc/systemd/system/pilibrary-$1@.service" <<UNIT
+[Unit]
+Description=$2
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/$3
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeDirectory=pi-library-update
+RuntimeDirectoryPreserve=yes
+UNIT
+  systemctl daemon-reload
+  systemctl enable "pilibrary-$1.socket"
+  # During an update from the screen, the sockets are in use and stay as they are.
+  if [ "${PI_LIBRARY_UPDATE:-}" = yes ]; then systemctl start "pilibrary-$1.socket"; else systemctl restart "pilibrary-$1.socket"; fi
+}
+remove_socket() {
+  systemctl disable --now "pilibrary-$1.socket" 2>/dev/null || true
+  rm -f "/etc/systemd/system/pilibrary-$1.socket" "/etc/systemd/system/pilibrary-$1@.service"
+}
 install_updater() {
   getent group pi-library >/dev/null || groupadd --system pi-library
   install -d -m 755 /opt/pi-library
-  cat > /opt/pi-library/system-update.sh <<'UPDATE'
+  root_script system-update.sh <<'UPDATE'
 #!/usr/bin/env bash
 # Updates this Pi, the same as: sudo apt-get update && sudo apt-get upgrade -y
-# It takes no input, so whoever starts it cannot make it do anything else.
+# It takes no input, so whoever starts it cannot make it do anything else. They get the
+# answer "ok" or the reason it will not run.
 set -uo pipefail
 dir="${UPDATE_DIR:-/run/pi-library-update}"
 log="$dir/log"
+
+exec 9>> "$dir/lock"
+flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
 
 state() { echo "$1" > "$dir/state.new" && mv "$dir/state.new" "$dir/state"; }
 ended=failed
@@ -121,7 +165,8 @@ trap 'exit 1' TERM INT
 
 : > "$log"
 state running
-exec >> "$log" 2>&1
+echo ok
+exec > "$log" 2>&1
 
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 # Ubuntu's needrestart would restart the control panel, and switch things off, mid-update.
@@ -142,7 +187,7 @@ if [ -e /run/reboot-required ] || grep -qE '^Setting up (linux-image|raspi-firmw
 fi
 ended="done"
 UPDATE
-  cat > /opt/pi-library/system-reboot.sh <<'REBOOT'
+  root_script system-reboot.sh <<'REBOOT'
 #!/usr/bin/env bash
 # Restarts this Pi, unless software is being installed. It takes no input, and
 # answers whoever asked with "ok" or the reason it will not.
@@ -156,69 +201,102 @@ echo ok
 sleep 1  # lets the answer reach the screen first
 exec systemctl reboot
 REBOOT
-  cat > "$updater_units.socket" <<'UNIT'
-[Unit]
-Description=Starts a system update for the Pi project library
+  root_script library-update.sh <<'LIBRARY'
+#!/usr/bin/env bash
+# Updates one library project on this Pi, from the project's own GitHub repository.
+# systemd starts it with the project's name. Whoever asked can't choose anything, and
+# gets the answer "ok" or the reason it will not run.
+set -uo pipefail
+base="${PI_LIBRARY_URL:-https://raw.githubusercontent.com/danijuan4/pi-project-library/main}"
+dir="${UPDATE_DIR:-/run/pi-library-update}"
+backup=/var/lib/pi-library-backup
 
-[Socket]
-ListenStream=/run/pi-library-update.sock
-SocketGroup=pi-library
-SocketMode=0660
-Accept=yes
-MaxConnections=1
+state() { printf '%s\n' "$@" > "$dir/$id.state.new" && mv "$dir/$id.state.new" "$dir/$id.state"; }
+stop() { ended=("failed" "$1"); exit 1; }
+start_service() { systemctl daemon-reload; systemctl enable "pi-$id"; systemctl restart "pi-$id"; }
+run_installer() { bash "$1" < /dev/null 9>&-; }
 
-[Install]
-WantedBy=sockets.target
-UNIT
-  cat > "$updater_units@.service" <<'UNIT'
-[Unit]
-Description=System update started from the Pi project library
-CollectMode=inactive-or-failed
-
-[Service]
-ExecStart=/usr/bin/flock -n -o /run/pi-library-update/lock /bin/bash /opt/pi-library/system-update.sh
-StandardInput=null
-StandardOutput=journal
-RuntimeDirectory=pi-library-update
-RuntimeDirectoryPreserve=yes
-UNIT
-  cat > "$reboot_units.socket" <<'UNIT'
-[Unit]
-Description=Reboots this Pi for the Pi project library
-
-[Socket]
-ListenStream=/run/pi-library-reboot.sock
-SocketGroup=pi-library
-SocketMode=0660
-Accept=yes
-MaxConnections=1
-
-[Install]
-WantedBy=sockets.target
-UNIT
-  cat > "$reboot_units@.service" <<'UNIT'
-[Unit]
-Description=Reboot started from the Pi project library
-CollectMode=inactive-or-failed
-
-[Service]
-ExecStart=/bin/bash /opt/pi-library/system-reboot.sh
-StandardInput=null
-StandardOutput=socket
-StandardError=journal
-RuntimeDirectory=pi-library-update
-RuntimeDirectoryPreserve=yes
-UNIT
-  systemctl daemon-reload
-  systemctl enable pilibrary-update.socket pilibrary-reboot.socket
-  systemctl restart pilibrary-update.socket pilibrary-reboot.socket
+# Whether the program answers with real readings, not only whether it has started.
+healthy() {
+  local port try
+  port=$(sed -n 's/^PORT=//p' "/etc/pi-library/$id.env")
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if curl -fs --noproxy '*' --max-time 5 "http://localhost:$port/state" | grep -q '"system"'; then return 0; fi
+    sleep "${UPDATE_WAIT:-2}"
+  done
+  return 1
 }
-# Control panel and Command center share the updater, so the last one out removes it.
+
+kept_files() {
+  local file
+  for file in /opt/pi-library "/etc/pi-library/$id.env" "/etc/systemd/system/pi-$id.service" \
+    /etc/systemd/system/pilibrary-* "/var/lib/private/pi-$id"; do
+    if [ -e "$file" ]; then echo "${file#/}"; fi
+  done
+}
+
+main() {
+  id="$1"
+  exec 9>> "$dir/lock"
+  flock -n 9 || { echo "This Pi is busy with another update."; exit 0; }
+  state running
+  echo ok
+  ended=("failed" "it stopped early")
+  work=$(mktemp -d)
+  trap 'state "${ended[@]}"; rm -rf "$work"' EXIT
+  trap 'exit 1' TERM INT
+  rm -f "$dir/$id.log"
+  (umask 077; : > "$dir/$id.log")  # the installer prints the password
+  exec > "$dir/$id.log" 2>&1
+
+  curl -fsSL --retry 2 --max-time 60 "$base/$id.sh" -o "$work/$id.sh" ||
+    stop "it could not be downloaded. Check the internet connection"
+  # bash would run a file that was cut short, so its last line has to be there too.
+  if ! grep -qx "id=$id" "$work/$id.sh" || [ "$(tail -n 1 "$work/$id.sh")" != "# End of $id" ] || ! bash -n "$work/$id.sh"; then stop "the downloaded file is damaged. Try again later"; fi
+  if [ "$(sha256sum < "$work/$id.sh")" = "$(cat "/opt/pi-library/$id.version" 2>/dev/null)" ]; then
+    ended=("current"); exit 0
+  fi
+
+  rm -rf "$backup"
+  install -d -m 700 "$backup"
+  kept_files > "$work/list"
+  tar -C / -cpf "$backup/$id.tar" -T "$work/list" || stop "the working version could not be saved first. Is the storage full?"
+
+  export NEEDRESTART_SUSPEND=1 PI_LIBRARY_UPDATE=yes
+  SUDO_USER=$(cat "/etc/pi-library/$id.owner" 2>/dev/null || true)
+  export SUDO_USER
+  if run_installer "$work/$id.sh" && healthy; then
+    rm -rf "$backup"
+    ended=("done"); exit 0
+  fi
+
+  echo "Putting the previous version back."
+  tar -C / -xpf "$backup/$id.tar"
+  start_service
+  if healthy; then rm -rf "$backup"; stop "the new version did not work, so the previous one is back"; fi
+  stop "neither the new version nor the previous one starts. Install it again from the menu"
+}
+# A function is read in full before it runs, so replacing this file midway is safe.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; exit; fi
+LIBRARY
+  knock_socket update "System update, started from the Pi project library" system-update.sh
+  knock_socket reboot "Reboot, started from the Pi project library" system-reboot.sh
+  knock_socket "$id" "Update of $id, started from the Pi project library" "library-update.sh $id"
+}
+# Lets the next update see whether there is anything new.
+remember_version() {
+  rm -f "/opt/pi-library/$id.version"
+  if [ -f "$0" ]; then sha256sum < "$0" > "/opt/pi-library/$id.version"; fi
+}
+# Control panel and Command center share the scripts, so the last one out removes them.
 remove_updater() {
-  if [ -e /opt/pi-library/control-panel.py ] || [ -e /opt/pi-library/command-center.py ]; then return 0; fi
-  systemctl disable --now pilibrary-update.socket pilibrary-reboot.socket 2>/dev/null || true
-  rm -f "$updater_units.socket" "$updater_units@.service" /opt/pi-library/system-update.sh \
-    "$reboot_units.socket" "$reboot_units@.service" /opt/pi-library/system-reboot.sh
+  remove_socket "$id"
+  rm -f "/opt/pi-library/$id.version" "/etc/pi-library/$id.owner"
+  if [ ! -e /opt/pi-library/control-panel.py ] && [ ! -e /opt/pi-library/command-center.py ]; then
+    remove_socket update
+    remove_socket reboot
+    rm -f /opt/pi-library/system-update.sh /opt/pi-library/system-reboot.sh /opt/pi-library/library-update.sh
+  fi
   systemctl daemon-reload
 }
 
@@ -248,6 +326,7 @@ password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || tru
 password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
 printf 'PASSWORD=%s\nPORT=8081\n' "$password" > "/etc/pi-library/$id.env"
 chmod 600 "/etc/pi-library/$id.env"
+echo "$owner" > "/etc/pi-library/$id.owner"  # updates from the screen need it
 
 install_updater
 install_service "Command center" no-pins pi-library <<'PYTHON'
@@ -304,6 +383,7 @@ def library_projects():
     names = sorted(os.path.basename(path)[:-8] for path in glob.glob(UNITS + "/pi-*.service"))
     return [{"name": n[3:].replace("-", " ").capitalize(), "running": has_processes(f"{os.path.dirname(own)}/{n}.service")} for n in names]
 
+RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
@@ -336,24 +416,37 @@ def update_status():
     else: words = ""
     return {"state": state, "text": words, "restart": state != "running" and os.path.exists(UPDATE_DIR + "/restart")}
 
+def app_status():
+    """How this program's own update is going. None if it can't be updated from here."""
+    if not os.path.exists(RUN + f"/pi-library-{APP}.sock"): return None
+    name, path = APP.replace("-", " ").capitalize(), f"{UPDATE_DIR}/{APP}.state"
+    try:
+        with open(path) as f: how, *reason = f.read().splitlines()
+        when = os.path.getmtime(path)
+    except (OSError, ValueError): return {"name": name, "state": "idle", "text": ""}
+    age, clock = time.time() - when, time.strftime(" at %H:%M", time.localtime(when))
+    if how == "running": return {"name": name, "state": how, "text": f"Updating {name}"}
+    if how == "failed" and age < 86400: return {"name": name, "state": how, "text": f"{name} update failed{clock}: " + " ".join(reason)}
+    if how in ("done", "current") and age < 600: return {"name": name, "state": "done", "text": name + (" updated" if how == "done" else " is already up to date, checked") + clock}
+    return {"name": name, "state": "idle", "text": ""}
+
+def knock(path):
+    """Ask systemd to run one of the fixed scripts. It answers "ok" or why it will not."""
+    if not os.path.exists(path): raise Bad("Install this project again from the menu to turn this on.")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4); s.connect(path); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"It could not be started ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "This Pi is busy with another update.")
+
 def start_update(_):
     global update_asked
-    now = update_status()
-    if now is None: raise Bad("Install this project again from the menu to turn on updates.")
-    if now["state"] == "running": raise Bad("An update is already running.")
-    try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(5); s.connect(UPDATE_SOCKET)
-    except OSError as error: raise Bad(f"The updater could not be started ({error.strerror or error}).")
+    knock(UPDATE_SOCKET)
     update_asked = time.monotonic()
 
-def start_reboot(_):
-    if not os.path.exists(REBOOT_SOCKET): raise Bad("Install this project again from the menu to turn on rebooting.")
-    try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(4); s.connect(REBOOT_SOCKET); answer = s.recv(500).decode(errors="replace").strip()
-    except OSError as error: raise Bad(f"The reboot could not be started ({error.strerror or error}).")
-    if answer != "ok": raise Bad(answer or "The reboot could not be started.")
+def start_reboot(_): knock(REBOOT_SOCKET)
+
+def start_app_update(_): knock(RUN + f"/pi-library-{APP}.sock")
 
 def machine():
     """The same on every project of one Pi. The name is included because copied SD cards share an ID."""
@@ -368,7 +461,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"id": machine(), "host": socket.gethostname(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET)}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status()}
 
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
@@ -419,12 +512,14 @@ def serve(page, state, actions):
     server.page, server.state, server.actions = page, lambda: {**state(), "version": version}, actions
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
+APP = "command-center"
 import urllib.error, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
 config = {"pis": [], "next": 1, "updates": {}}  # updates: Pi id -> how its last update went
-rebooting = {}  # Pi id -> (when it was asked, how long it had been on)
+rebooting = {}  # Pi id -> when it was asked
+updating = {}  # Pi id -> when its control panel was last seen updating itself
 running = set()  # Pi ids with an update going on
 seen = {}  # Pi id -> {"state": its panel's last answer, "error": ...}
 
@@ -475,6 +570,8 @@ def look(pi):
     with lock:
         if pi in config["pis"]:
             seen[pi["id"]] = result
+            if result["state"] and (result["state"]["system"].get("app") or {}).get("state") == "running": updating[pi["id"]] = time.monotonic()
+            elif result["state"]: updating.pop(pi["id"], None)
             if result["state"]: remember(pi["id"], result["state"]["system"])
 
 def watch(pi):
@@ -520,15 +617,21 @@ def reboot_pi(q):
     if q.get("pi") == 0: return start_reboot(q)
     with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
     if not pi: raise Bad("That Pi is no longer here.")
-    answer = ask(pi, "reboot", {})
-    with lock: rebooting[pi["id"]] = (time.monotonic(), answer["system"]["up"])
+    ask(pi, "reboot", {})
+    with lock: rebooting[pi["id"]] = time.monotonic()
+
+def update_app(q):
+    if q.get("pi") == 0: return start_app_update(q)
+    with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
+    if not pi: raise Bad("That Pi is no longer here.")
+    answer = ask(pi, "update-app", {})
+    with lock: seen[pi["id"]] = {"state": answer, "error": None}; updating[pi["id"]] = time.monotonic()
 
 def still_rebooting(pi_id, now):
     """From the tap until the Pi answers again. Gives up if it never went off, or stays off."""
     if pi_id not in rebooting: return False
-    asked, was_on = rebooting[pi_id]
-    waited = time.monotonic() - asked
-    back = now["state"] and (now["state"]["system"]["up"] < was_on or waited > 45)
+    waited = time.monotonic() - rebooting[pi_id]
+    back = now["state"] and (now["state"]["system"]["up"] < waited or waited > 45)
     if back or waited > 300: del rebooting[pi_id]; return False
     return True
 
@@ -538,6 +641,8 @@ def state():
     def shown(p):
         now = seen.get(p["id"], {"state": None, "error": "Connecting..."})
         if still_rebooting(p["id"], now): return {"state": None, "error": "Rebooting. This takes a minute or two."}
+        # It goes quiet for a moment when the new version starts.
+        if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
     with lock: return {"system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], **shown(p)} for p in config["pis"]]}
@@ -551,7 +656,7 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
-.on .btn{background:#e02a5c}.acts{display:flex;gap:10px;flex-basis:100%}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
+.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
 </style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button></header><main><p id="msg" role="status"></p>
@@ -569,16 +674,18 @@ function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,va
  if(d.kind=="speed"){const step=n=>{const b=el("button",{className:"btn",textContent:n>0?"+":"\u2212",onclick:()=>set(Math.max(0,Math.min(100,(v||0)+n)))});b.setAttribute("aria-label",d.name+(n>0?" faster":" slower"));return b};return el("div",{className:"tile"+(v?" on":"")},name,el("div",{className:"steps"},step(-25),el("span",{className:"big",textContent:v==null?"--":v?v+"%":"Off"}),step(25)))}
  const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words}))}
 let armed={key:null,until:0};
-function sureButton(id,path,label,again){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(id?S.pis.find(p=>p.id==id).name:"this screen"));
+function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
  b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
-function updater(id,s){const up=s.update,out=[];
- if(up?.text)out.push(el("span",{className:up.state=="failed"?"hot":"stat",textContent:up.text}));if(up?.restart)out.push(el("span",{className:"hot",textContent:"Reboot to finish"}));if(up?.state=="running")return out;
- if(id&&!("reboot"in s))out.push(el("span",{className:"stat",textContent:"Install Control panel again on this Pi to "+("update"in s?"reboot":"update and reboot")+" it from here"}));
- const buttons=[];if(up)buttons.push(sureButton(id,"update","Update system","Tap again to update"));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap again to reboot"));
+function updater(id,s){const up=s.update,own=!id||S.system.id&&s.id==S.system.id,apps=[[id,s.app]],out=[];if(id&&own)apps.push([0,S.system.app]);
+ const note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:t}));
+ if(up?.text)note(up.text,up.state=="failed");if(up?.restart)note("Reboot to finish",true);for(const[,a]of apps)if(a?.text)note(a.text,a.state=="failed");
+ if(up?.state=="running"||apps.some(([,a])=>a?.state=="running"))return out;
+ if(id&&!("app"in s))note("Install Control panel again on this Pi to get all the buttons");
+ const buttons=[];if(up)buttons.push(sureButton(id,"update","Update system","Tap again to update"));for(const[n,a]of apps)if(a)buttons.push(sureButton(n,"update-app","Update "+a.name,"Tap again to update",id));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap again to reboot"));
  if(buttons.length)out.push(el("div",{className:"acts"},...buttons));return out}
 function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),bits=[["Chip "+temp(s.chip,u),s.chip>=75],["Memory "+s.memory+"%",s.memory>=90],["Busy "+s.load+"%",s.load>=95],["Storage "+s.disk+"%",s.disk>=90],["On for "+up(s.up),false]];
  if(down.length)bits.push(["Stopped: "+down.join(", "),true]);return el("div",{className:"pi"},el("h2",{textContent:name}),...bits.map(([t,h])=>el("span",{className:h?"hot":"stat",textContent:t})),...updater(id,s))}
-function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.update]);if(key==shown)return;shown=key;const kids=[];let u="F";
+function draw(){if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.pis,S.system.chip,S.system.memory,S.system.load,S.system.update,S.system.app]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
@@ -593,10 +700,11 @@ call("state");setInterval(()=>{if(!busy)call("state")},2000);
 def main():
     load(SAVE, config)
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi})
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app})
 
 if __name__ == "__main__": main()
 PYTHON
+remember_version
 
 screen=no
 if command -v labwc >/dev/null; then
@@ -634,3 +742,4 @@ if [ "$screen" = yes ]; then
 else
   printf '\nThis Pi has no desktop that can show it full screen, so use it from a web browser.\n'
 fi
+# End of command-center
