@@ -472,7 +472,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.14"  # goes up with every release of this project
+VERSION = "1.15"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -910,7 +910,8 @@ def move_pi(q):
         save(SAVE, config)
 
 # What the Settings page can choose. The first choice is what you get until you change it.
-SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30)}
+SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30),
+            "theme": ("red", "blue", "green", "purple", "orange", "gray", "matrix", "space"), "motion": (True, False)}
 
 def setting(name): return config["settings"].get(name, SETTINGS[name][0])
 
@@ -1281,17 +1282,26 @@ def state():
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
-:root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d}
+:root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d;--head:#a80f38;--tab:#7d0a29;--act:#e02a5c}
+[data-theme=blue]{--bg:#08111f;--tile:#14263f;--ink:#eef5ff;--soft:#a3bbd9;--off:#30507a;--head:#134a9c;--tab:#0c3270;--act:#2468d6}
+[data-theme=green]{--bg:#08160e;--tile:#143022;--ink:#effaf3;--soft:#a2c7b1;--off:#315c45;--head:#0d6238;--tab:#084426;--act:#147a48}
+[data-theme=purple]{--bg:#130b20;--tile:#291a42;--ink:#f6f0ff;--soft:#bfaadb;--off:#51387a;--head:#55299c;--tab:#3b1a72;--act:#7d44dc}
+[data-theme=orange]{--bg:#190e05;--tile:#35200f;--ink:#fff5ec;--soft:#d6b598;--off:#694425;--head:#963f06;--tab:#6b2b02;--act:#b84f0a}
+[data-theme=gray]{--bg:#101214;--tile:#23272b;--ink:#f3f5f7;--soft:#aeb6bd;--off:#474f57;--head:#363d44;--tab:#22282d;--act:#5b6977}
+[data-theme=matrix]{--bg:#000500;--tile:#04160a;--ink:#dcffe6;--soft:#8cc79d;--off:#13482a;--head:#02200d;--tab:#01140a;--act:#0c7a37}
+[data-theme=space]{--bg:#050718;--tile:#141a3a;--ink:#f1f3ff;--soft:#aab3dc;--off:#363f78;--head:#1a1650;--tab:#110e38;--act:#5b4be0}
+[data-theme=matrix] :is(.tile,.btn){box-shadow:inset 0 0 0 1px #1d6b38}[data-theme=matrix] :is(body,button,input){font-family:ui-monospace,"DejaVu Sans Mono",monospace;letter-spacing:-.03em}[data-theme=matrix] #tabs button{letter-spacing:-.08em}@media(min-width:701px){[data-theme=matrix].fit #tabs.four button{font-size:min(16px,calc((100vw - 120px)/46))}}
+[data-theme=space] header{background:linear-gradient(100deg,#171352,#3a1c63 60%,#123a66)}#sky{position:fixed;inset:0;z-index:-1;pointer-events:none}
 *{box-sizing:border-box;min-width:0}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.35 system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:manipulation}
-header{background:#a80f38;padding:10px 18px;display:flex;align-items:center;gap:18px;position:sticky;top:0;z-index:1}#time{font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}#date{flex:1}
+header{background:var(--head);padding:10px 18px;display:flex;align-items:center;gap:18px;position:sticky;top:0;z-index:1}#time{font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}#date{flex:1}
 main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}.lv{font-weight:700;color:#6fdc97}.lv1{color:#ffd166}.lv2{color:#ff9d4d}.lv3{color:#ff7b7b}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,180px),1fr));gap:12px}
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
-.big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
+.big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:var(--act)}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
-.on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/32));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
+.on .btn{background:var(--act)}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:var(--tab);color:var(--ink);cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/32));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
 .fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three,.opts){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
-.grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:#e02a5c}
+.grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:var(--act)}
 #dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#asleep{position:fixed;inset:0;z-index:10}
 @media(max-width:600px){html:not(.fit) .row{flex-wrap:wrap}}.moves{flex:none;flex-wrap:nowrap;gap:8px}.move{min-width:48px;font-size:22px}.move:disabled{opacity:.3;cursor:default}
 .part{font-size:22px;margin:12px 4px 4px}
@@ -1299,8 +1309,8 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 #pages{display:none}.fit #pages.on{display:flex;flex:none;justify-content:space-between;align-items:center;gap:12px;padding:0 14px 8px}#pages .btn:disabled{visibility:hidden}
 .mid{font-size:28px}.net{justify-content:start;gap:6px}.both{display:flex;justify-content:space-between;gap:10px;font-size:22px;margin-bottom:4px}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
-#msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}.fit #msg{position:fixed;z-index:2;top:0;left:0;right:130px;min-height:54px;margin:0;padding:6px 14px;display:flex;align-items:center;background:#1b0a10;font-size:clamp(14px,2.4vw,18px);line-height:1.2}.fit #msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button></div></header><main><p id="msg" role="status"></p>
+#msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}.fit #msg{position:fixed;z-index:2;top:0;left:0;right:130px;min-height:54px;margin:0;padding:6px 14px;display:flex;align-items:center;background:var(--bg);font-size:clamp(14px,2.4vw,18px);line-height:1.2}.fit #msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
+</style></head><body><canvas id="sky" hidden></canvas><header><div id="time"></div><div id="date"></div><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
@@ -1323,15 +1333,40 @@ function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,va
  if(d.kind=="switch"){const b=el("button",{className:"tile",onclick:()=>set(v?0:100)},name,el("span",{className:"big",textContent:v==null?"--":v?"On":"Off"}));b.setAttribute("aria-pressed",!!v);return b}
  if(d.kind=="speed"){const step=n=>{const b=el("button",{className:"btn",textContent:n>0?"+":"\u2212",onclick:()=>set(Math.max(0,Math.min(100,(v||0)+n)))});b.setAttribute("aria-label",d.name+(n>0?" faster":" slower"));return b};return el("div",{className:"tile"+(v?" on":"")},name,el("div",{className:"steps"},step(-25),el("span",{className:"big",textContent:v==null?"--":v?v+"%":"Off"}),step(25)))}
  const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words}))}
+const THEMES=[["red","Red"],["blue","Blue"],["green","Green"],["purple","Purple"],["orange","Orange"],["gray","Gray"],["matrix","Matrix"],["space","Starry Night"]];
+// Backgrounds that move. Each step draws only what changed, a few times a second, so a Pi 3 can keep up.
+const SKIES={
+ matrix(c,w,h){const size=18,rows=Math.ceil(h/size),signs="0123456789ABCDEFGHJKLNPRSTUVXYZ:=*+<>",drops=Array.from({length:Math.ceil(w/size)},()=>({row:-Math.floor(Math.random()*rows*1.5),tail:6+Math.floor(Math.random()*12),slow:1+Math.floor(Math.random()*3)}));let turn=0;
+  c.font=`bold ${size-3}px monospace`;c.textAlign="center";
+  const put=(x,y,color)=>{c.clearRect(x*size,y*size,size,size);if(color){c.save();c.translate((x+.5)*size,(y+.8)*size);c.scale(-1,1);c.fillStyle=color;c.fillText(signs[Math.floor(Math.random()*signs.length)],0,0);c.restore()}};
+  const step=()=>{turn++;drops.forEach((d,x)=>{if(turn%d.slow)return;if(d.row>=0)put(x,d.row,"#17662f");put(x,d.row-1,"#0b3a1a");put(x,d.row-d.tail,"");if(++d.row-d.tail>rows){d.row=-Math.floor(Math.random()*rows/2);d.tail=6+Math.floor(Math.random()*12)}})};
+  for(let i=0;i<120;i++)step();return[step,150]},
+ space(c,w,h){const any=Math.random,glow=(x,y,size,color)=>{const g=c.createRadialGradient(x,y,0,x,y,size);g.addColorStop(0,color);g.addColorStop(1,"transparent");c.fillStyle=g;c.fillRect(0,0,w,h)};
+  glow(w*.2,h*.85,w*.45,"#3b1d6e88");glow(w*.55,h*.55,w*.35,"#5a2a7a55");glow(w*.85,h*.2,w*.4,"#12406e88");
+  const star=(x,y,size,light)=>{c.fillStyle=`rgba(${any()<.25?"255,225,190":"215,228,255"},${light})`;c.beginPath();c.arc(x,y,size,0,7);c.fill()};
+  // The galaxy is a band of faint stars from the lower left to the upper right.
+  for(let i=0;i<w*h/500;i++){const t=any(),off=(any()+any()+any()-1.5)*h*.35;star(t*w,h*(1-t)+off,.6,.15+any()*.35)}for(let i=0;i<w*h/3500;i++)star(any()*w,any()*h,.5+any()*.8,.4+any()*.5);
+  const bright=Array.from({length:14},()=>{const x=Math.round(any()*w),y=Math.round(any()*h);return{x,y,under:c.getImageData((x-5)*c.dots,(y-5)*c.dots,10*c.dots,10*c.dots)}}),shine=(b,light)=>{c.putImageData(b.under,(b.x-5)*c.dots,(b.y-5)*c.dots);star(b.x,b.y,1.7,light)};
+  for(const b of bright)shine(b,.9);let turn=0;return[()=>{const b=bright[turn++%bright.length];shine(b,.35+any()*.65)},400]}};
+let sky={key:"",timer:0};
+function paint(){const{theme,motion}=S.settings,still=!motion||S.screen?.asleep||document.hidden||matchMedia("(prefers-reduced-motion:reduce)").matches,key=[theme,still,innerWidth,innerHeight].join();if(key==sky.key)return;
+ const same=sky.key.split(",")[0]==theme&&sky.key.endsWith([innerWidth,innerHeight].join());sky.key=key;clearInterval(sky.timer);document.documentElement.dataset.theme=theme;try{localStorage.theme=theme}catch{}
+ const make=SKIES[theme],canvas=$("sky");canvas.hidden=!make;if(!make){sky.step=null;return}
+ if(!same||!sky.step){const c=canvas.getContext("2d"),dots=Math.min(devicePixelRatio||1,2);canvas.width=innerWidth*dots;canvas.height=innerHeight*dots;canvas.style.width=innerWidth+"px";canvas.style.height=innerHeight+"px";c.dots=dots;c.scale(dots,dots);sky.step=make(c,innerWidth,innerHeight)}
+ if(!still)sky.timer=setInterval(...sky.step)}
+try{document.documentElement.dataset.theme=localStorage.theme||"red"}catch{}
+addEventListener("resize",()=>{if(S?.settings)paint()});document.addEventListener("visibilitychange",()=>{if(S?.settings)paint()});
 const unit=own=>S.settings.unit||own;
 const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
 // Settings: a switch for each tab, and a row of choices for the rest.
 function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>el("div",{className:"opt"},el("span",{textContent:words}),el("div",{},...k));
  const show=(name,words)=>{const on=S.settings[name],b=el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)});b.setAttribute("role","switch");b.setAttribute("aria-checked",on);b.setAttribute("aria-label",words);return opt(words,b)};
  const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=el("button",{className:"btn",textContent:t,onclick:set(name,value)});b.setAttribute("aria-pressed",value===now);b.setAttribute("aria-label",words+": "+t);return b}));
+ const colors=pick("theme","Colors",S.settings.theme,...THEMES);colors.classList.add("wide");
  for(const e of[...$("opts").children])if(e!=$("dim"))e.remove();  // the slider may be under a finger, so it stays
  $("opts").append(...(kiosk?[pick("idle","Dim after",S.settings.idle,[0,"Off"],[5,"5 Min"],[15,"15 Min"],[30,"30 Min"])]:[]),show("power","EcoFlow Power Monitoring tab"),show("network","Network Monitoring tab"),show("starlink","Starlink Monitoring tab"),
-  pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]))}
+  pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),
+  ...(SKIES[S.settings.theme]?[show("motion","Moving background")]:[]),colors)}
 let armed={key:null,until:0};
 function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
  b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
@@ -1416,7 +1451,7 @@ const go=v=>{location.hash=v;first();view()};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
 $("settings").onclick=()=>go($("view-settings").hidden?"settings":tab);
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();paint();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one. It is easiest from your phone."}));
