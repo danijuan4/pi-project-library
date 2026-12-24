@@ -377,6 +377,130 @@ remove_brightness() {
   rm -f /opt/pi-library/screen-brightness.sh
 }
 
+# Only root may read any serial port, so a fixed script reads the GPS receiver. It takes no input.
+install_gps() {
+  root_script gps-location.py <<'GPS'
+#!/usr/bin/env python3
+"""Reads the position from a USB GPS receiver, and answers with "latitude longitude" or the
+reason there is none. It takes no input. It only opens receivers that call themselves GPS,
+because opening any other serial port could restart a board or key a radio."""
+import glob, os, re, select, sys, termios, time
+
+DEVICES, SYS = os.environ.get("GPS_DEVICES", "/dev"), os.environ.get("GPS_SYS", "/sys/class/tty")
+UBLOX = "1546"
+
+def usb_words(name):
+    """The maker's number, and the names, of the USB device behind a serial port."""
+    folder = os.path.realpath(f"{SYS}/{name}/device")
+    for _ in range(4):
+        if os.path.exists(folder + "/idVendor"):
+            def read(part):
+                try:
+                    with open(f"{folder}/{part}", errors="replace") as f: return f.read().strip()
+                except OSError: return ""
+            return read("idVendor"), read("manufacturer") + " " + read("product")
+        folder = os.path.dirname(folder)
+    return "", ""
+
+def receivers():
+    ports = sorted(os.path.basename(p) for kind in ("ttyACM*", "ttyUSB*") for p in glob.glob(f"{DEVICES}/{kind}"))
+    found = [p for p in ports for maker, words in [usb_words(p)] if maker == UBLOX or re.search(r"\b(GPS|GNSS|GLONASS)\b", words, re.I)]
+    return found, len(ports) > len(found)
+
+def position(line):
+    """(latitude, longitude) from one line of the receiver, "none" for no fix yet, or None for any other line."""
+    whole = re.fullmatch(r"\$(G[A-Z](RMC|GGA),[^*]*)\*([0-9A-Fa-f]{2})", line.strip())
+    if not whole: return None
+    check = 0
+    for letter in whole[1]: check ^= ord(letter)
+    if check != int(whole[3], 16): return None
+    part = whole[1].split(",")
+    at, fixed = (3, part[2] == "A") if whole[2] == "RMC" else (2, part[6] not in ("", "0"))
+    if not fixed: return "none"
+    def degrees(value, side):
+        whole_part, minutes = divmod(float(value), 100)
+        return (whole_part + minutes / 60) * (-1 if side in "SW" else 1)
+    try: latitude, longitude = degrees(part[at], part[at + 1]), degrees(part[at + 2], part[at + 3])
+    except (ValueError, IndexError): return None
+    return (latitude, longitude) if abs(latitude) <= 90 and abs(longitude) <= 180 else None
+
+def listen(name, seconds=4):
+    port = os.open(f"{DEVICES}/{name}", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        try:
+            mode = termios.tcgetattr(port)
+            mode[0] = mode[1] = mode[3] = 0
+            mode[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            mode[4] = mode[5] = termios.B9600
+            termios.tcsetattr(port, termios.TCSANOW, mode)
+        except termios.error: pass
+        end, text, talks = time.monotonic() + seconds, b"", False
+        while time.monotonic() < end:
+            if not select.select([port], [], [], .5)[0]: continue
+            try: text += os.read(port, 4096)
+            except BlockingIOError: continue
+            *lines, text = text[-8192:].split(b"\n")
+            for line in lines:
+                got = position(line.decode("ascii", "replace"))
+                if got == "none": talks = True
+                elif got: return got
+        return "none" if talks else None
+    finally: os.close(port)
+
+def main():
+    found, others = receivers()
+    if not found: return "no-receiver" if not others else "not-gps"
+    answers = []
+    for name in found:
+        try: got = listen(name)
+        except OSError: got = None
+        if isinstance(got, tuple): return f"{got[0]:.2f} {got[1]:.2f}"  # about a kilometer, which is plenty for weather
+        answers.append(got)
+    return "no-fix" if "none" in answers else "silent"
+
+if __name__ == "__main__":
+    print(main()); sys.stdout.flush()
+GPS
+  cat > /etc/systemd/system/pilibrary-gps.socket <<'UNIT'
+[Unit]
+Description=GPS position, for the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-gps.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > /etc/systemd/system/pilibrary-gps@.service <<'UNIT'
+[Unit]
+Description=GPS position, for the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/pi-library/gps-location.py
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+TimeoutStartSec=30
+UNIT
+  systemctl daemon-reload
+  systemctl enable pilibrary-gps.socket
+  systemctl restart pilibrary-gps.socket
+}
+remove_gps() {
+  remove_socket gps
+  rm -f /opt/pi-library/gps-location.py
+}
+
 [ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
 owner="${SUDO_USER:-root}"
 [ "$owner" != root ] || fail "run this from your normal account, not as root."
@@ -390,6 +514,7 @@ if [ "${1:-}" = --uninstall ]; then
   say "Removing it, with its list of Pis"
   remove_service
   remove_brightness
+  remove_gps
   remove_updater
   rm -f "$opener" "$keys"
   as_owner rm -rf "$home/.config/pi-library"
@@ -412,6 +537,7 @@ echo "$owner" > "/etc/pi-library/$id.owner"  # updates from the screen need it
 
 install_updater
 install_brightness
+install_gps
 install_service "Command center" no-pins pi-library <<'PYTHON'
 import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
 from urllib.parse import parse_qs
@@ -472,7 +598,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.15"  # goes up with every release of this project
+VERSION = "1.16"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -757,11 +883,11 @@ def serve(page, state, actions, only_here=()):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center"
-import http.client, math, secrets, struct, urllib.error, urllib.request
+import http.client, math, secrets, struct, urllib.error, urllib.parse, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
-config = {"pis": [], "next": 1, "updates": {}, "brightness": 100, "settings": {}}  # updates: Pi id -> how its last update went
+config = {"pis": [], "next": 1, "updates": {}, "brightness": 100, "settings": {}, "place": {}}  # updates: Pi id -> how its last update went
 rebooting = {}  # Pi id -> when it was asked
 updating = {}  # Pi id -> when its control panel was last seen updating itself
 running = set()  # Pi ids with an update going on
@@ -911,7 +1037,7 @@ def move_pi(q):
 
 # What the Settings page can choose. The first choice is what you get until you change it.
 SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30),
-            "theme": ("red", "blue", "green", "purple", "orange", "gray", "matrix", "space"), "motion": (True, False)}
+            "theme": ("red", "blue", "green", "purple", "orange", "gray", "matrix", "space"), "motion": (True, False), "gps": (False, True)}
 
 def setting(name): return config["settings"].get(name, SETTINGS[name][0])
 
@@ -921,6 +1047,9 @@ def set_setting(q):
     with lock:
         config["settings"][name] = value
         save(SAVE, config)
+    if name == "gps":
+        gps_seen.update(where=None, at=-1e9, tried=-1e9, problem=None)
+        weather_wake.set()
 
 def set_value(q):
     with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
@@ -1254,6 +1383,97 @@ def starlink_state():
     fresh = seen["reading"] and time.monotonic() - seen["at"] < 20  # one missed answer is nothing to show
     return {"reading": seen["reading"] if fresh else None, "problem": None if fresh else seen["error"]}
 
+# Weather from Open-Meteo, which is free for personal use and needs no account. It gets a
+# position rounded to about a kilometer, and nothing at all until a ZIP code or a GPS
+# receiver has given one.
+WEATHER_FROM, PLACES_FROM = "https://api.open-meteo.com/v1/forecast", "https://geocoding-api.open-meteo.com/v1/search"
+GPS_SOCKET = RUN + "/pi-library-gps.sock"
+WEATHER_EVERY, GPS_EVERY, GPS_LASTS = 900, 600, 6 * 3600  # seconds
+SKY = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "cloudy", 45: "fog", 48: "freezing fog", 51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle", 57: "freezing drizzle", 61: "light rain", 63: "rain", 65: "heavy rain",
+       66: "freezing rain", 67: "freezing rain", 71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains", 80: "light showers", 81: "showers", 82: "heavy showers", 85: "snow showers", 86: "heavy snow showers", 95: "thunderstorm", 96: "thunderstorm, hail", 97: "heavy thunderstorm", 99: "thunderstorm, hail"}
+GPS_WORDS = {"no-receiver": "No receiver found", "not-gps": "What is plugged in does not say it is a GPS receiver", "no-fix": "No satellites yet. It needs a view of the sky", "silent": "The receiver is not sending anything"}
+weather_seen = {"reading": None, "at": 0, "where": None, "error": None}
+gps_seen = {"where": None, "at": -1e9, "tried": -1e9, "problem": None}
+weather_wake = threading.Event()
+
+def fetch(address, **q):
+    with urllib.request.urlopen(address + "?" + urllib.parse.urlencode(q, safe=","), timeout=10) as answer: return json.loads(answer.read(1000000))
+
+def find_zip(code):
+    try: found = fetch(PLACES_FROM, name=code, count=20, countryCode="US").get("results") or []
+    except (OSError, ValueError, AttributeError): raise Bad("The ZIP code could not be looked up. Check the internet connection.")
+    try:
+        place = next((p for p in found if code in (p.get("postcodes") or [])), None)
+        if place: return {"zip": code, "name": ", ".join(str(place[k])[:40] for k in ("name", "admin1") if place.get(k)), "where": [round(float(place["latitude"]), 2), round(float(place["longitude"]), 2)]}
+    except (KeyError, TypeError, ValueError, AttributeError): pass
+    raise Bad("That ZIP code was not found. Try one nearby.")
+
+def set_zip(q):
+    code = q.get("zip")
+    if type(code) is not str or not re.fullmatch(r"(\d{5})?", code, re.A): raise Bad("A ZIP code has five digits.")
+    place = find_zip(code) if code else {}
+    with lock:
+        config["place"] = place
+        save(SAVE, config)
+    weather_wake.set()
+
+def look_at_gps():
+    gps_seen["tried"] = time.monotonic()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(25); s.connect(GPS_SOCKET); answer = s.recv(200).decode(errors="replace").strip()
+    except OSError: answer = "silent"
+    spot = re.fullmatch(r"(-?\d+\.\d+) (-?\d+\.\d+)", answer)
+    if spot: gps_seen.update(where=[float(spot[1]), float(spot[2])], at=time.monotonic(), problem=None)
+    else: gps_seen["problem"] = GPS_WORDS.get(answer, "The receiver could not be read")
+
+def weather_place():
+    """(position, name, whether it is from GPS), or None. A GPS position lasts a while, for when the receiver loses the sky."""
+    if setting("gps") and gps_seen["where"] and time.monotonic() - gps_seen["at"] < GPS_LASTS: return gps_seen["where"], "GPS position", True
+    place = config["place"]
+    return (place["where"], place["name"], False) if place else None
+
+def weather_reading(data):
+    def number(block, key, at=None):
+        v = block.get(key)
+        if at is not None: v = v[at] if isinstance(v, list) and at < len(v) else None
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    now, days = data["current"], data["daily"]
+    if number(now, "temperature_2m") is None: raise ValueError("no temperature")
+    clock = lambda key: str(days[key][0])[-5:] if re.fullmatch(r"[\d-]+T\d\d:\d\d", str((days.get(key) or [""])[0])) else None
+    return {"temp": number(now, "temperature_2m"), "feels": number(now, "apparent_temperature"), "humidity": number(now, "relative_humidity_2m"), "wind": number(now, "wind_speed_10m"), "gusts": number(now, "wind_gusts_10m"), "sky": SKY.get(number(now, "weather_code"), ""),
+            "sunrise": clock("sunrise"), "sunset": clock("sunset"),
+            "days": [{"day": "Today" if i == 0 else time.strftime("%A", time.strptime(day, "%Y-%m-%d")), "sky": SKY.get(number(days, "weather_code", i), ""), "high": number(days, "temperature_2m_max", i), "low": number(days, "temperature_2m_min", i),
+                      "rain": number(days, "precipitation_probability_max", i)} for i, day in enumerate(days["time"][:5])]}
+
+def look_at_weather():
+    place = weather_place()
+    if not place: return
+    where = place[0]
+    try:
+        data = fetch(WEATHER_FROM, latitude=where[0], longitude=where[1], current="temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_gusts_10m",
+                     daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset", timezone="auto", forecast_days=5)
+        weather_seen.update(reading=weather_reading(data), at=time.time(), where=where, error=None)
+    except (OSError, http.client.HTTPException): weather_seen["error"] = "The weather service can't be reached. Check the internet connection"
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError): weather_seen["error"] = "The weather service answered in a way this version doesn't understand"
+
+def watch_weather():
+    while True:
+        weather_wake.clear()
+        try:
+            if setting("gps") and time.monotonic() - gps_seen["tried"] > (60 if gps_seen["problem"] else GPS_EVERY): look_at_gps()
+            place = weather_place()
+            if place and (place[0] != weather_seen["where"] or weather_seen["error"] or not 0 <= time.time() - weather_seen["at"] < WEATHER_EVERY): look_at_weather()
+        except Exception as error: print("weather:", type(error).__name__, flush=True)
+        weather_wake.wait(60)
+
+def weather_state():
+    place, seen = weather_place(), dict(weather_seen)
+    fresh = place and seen["reading"] and seen["where"] == place[0] and time.time() - seen["at"] < 3 * 3600
+    gps = None if not setting("gps") else {"problem": gps_seen["problem"], "found": bool(place and place[2]), "looking": gps_seen["tried"] < 0}
+    return {"zip": config["place"].get("zip"), "zip_name": config["place"].get("name"), "gps": gps, "place": place[1] if place else None, "reading": seen["reading"] if fresh else None,
+            "at": time.strftime("%H:%M", time.localtime(seen["at"])) if fresh else None, "problem": seen["error"] if place else None}
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -1278,7 +1498,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -1300,9 +1520,11 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:var(--act)}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:var(--act)}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:var(--tab);color:var(--ink);cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/32));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
-.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three,.opts){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
-.grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:var(--act)}
-#dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#asleep{position:fixed;inset:0;z-index:10}
+.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three,.opts,.days){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
+.grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.fit .grid.opts{grid-template-columns:1fr 1fr}@media(max-width:600px) and (orientation:portrait){.fit .grid.opts{grid-template-columns:1fr}}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:var(--act)}
+#dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#weather{text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}.days{grid-template-columns:repeat(5,1fr);margin-top:12px}.days .big{font-size:26px}.days .tile{min-height:104px;padding:12px}.sky::first-letter{text-transform:uppercase}.fit #weather{max-width:calc(100vw - 550px)}@media(max-width:760px){.fit.wx #date{display:none}.fit #weather{max-width:calc(100vw - 310px);margin-left:auto}}@media(max-width:600px){html:not(.fit) .days{grid-template-columns:1fr 1fr}}
+#pad{position:fixed;inset:0;z-index:8;background:#000b;display:grid;place-items:center}#pad>div{background:var(--tile);border-radius:14px;padding:min(16px,3vh);width:min(340px,94vw);display:grid;gap:min(10px,2vh)}#pad p{margin:0;font-size:min(16px,5vh)}#pad-code{font-size:min(34px,8vh);font-weight:800;letter-spacing:.2em;text-align:center;line-height:1}#keys-0-9{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#pad .btn{min-height:clamp(38px,11.8vh,54px);font-size:20px;padding:0}#pad .acts{flex-wrap:nowrap}#pad .acts .btn{flex:1}#pad-yes{background:var(--act)}#pad .btn:disabled{opacity:.4}
+#asleep{position:fixed;inset:0;z-index:10}
 @media(max-width:600px){html:not(.fit) .row{flex-wrap:wrap}}.moves{flex:none;flex-wrap:nowrap;gap:8px}.move{min-width:48px;font-size:22px}.move:disabled{opacity:.3;cursor:default}
 .part{font-size:22px;margin:12px 4px 4px}
 .fit #tabs.four button{font-size:min(17px,calc((100vw - 120px)/42))}@media(max-width:700px){.fit #tabs.four button{white-space:normal;font-size:12px;line-height:1.1}}
@@ -1310,12 +1532,13 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .mid{font-size:28px}.net{justify-content:start;gap:6px}.both{display:flex;justify-content:space-between;gap:10px;font-size:22px;margin-bottom:4px}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}.fit #msg{position:fixed;z-index:2;top:0;left:0;right:130px;min-height:54px;margin:0;padding:6px 14px;display:flex;align-items:center;background:var(--bg);font-size:clamp(14px,2.4vw,18px);line-height:1.2}.fit #msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><canvas id="sky" hidden></canvas><header><div id="time"></div><div id="date"></div><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button></div></header><main><p id="msg" role="status"></p>
+</style></head><body><canvas id="sky" hidden></canvas><header><div id="time"></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
+<div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
 <div id="view-settings" class="view" role="region" aria-label="Settings" hidden><section><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></section><section id="manage"><h2 class="part">Edit Pis</h2><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><div id="asleep" hidden></div><script>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="asleep" hidden></div><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
@@ -1362,10 +1585,12 @@ const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]
 function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>el("div",{className:"opt"},el("span",{textContent:words}),el("div",{},...k));
  const show=(name,words)=>{const on=S.settings[name],b=el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)});b.setAttribute("role","switch");b.setAttribute("aria-checked",on);b.setAttribute("aria-label",words);return opt(words,b)};
  const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=el("button",{className:"btn",textContent:t,onclick:set(name,value)});b.setAttribute("aria-pressed",value===now);b.setAttribute("aria-label",words+": "+t);return b}));
+ const gps=show("gps","GPS receiver");if(gpsWords())gps.firstChild.append(el("br"),el("span",{className:"stat",textContent:gpsWords()}));
  const colors=pick("theme","Colors",S.settings.theme,...THEMES);colors.classList.add("wide");
  for(const e of[...$("opts").children])if(e!=$("dim"))e.remove();  // the slider may be under a finger, so it stays
- $("opts").append(...(kiosk?[pick("idle","Dim after",S.settings.idle,[0,"Off"],[5,"5 Min"],[15,"15 Min"],[30,"30 Min"])]:[]),show("power","EcoFlow Power Monitoring tab"),show("network","Network Monitoring tab"),show("starlink","Starlink Monitoring tab"),
+ $("opts").append(...(kiosk?[pick("idle","Dim after (min)",S.settings.idle,[0,"Off"],[5,"5"],[15,"15"],[30,"30"])]:[]),show("power","EcoFlow Power Monitoring tab"),show("network","Network Monitoring tab"),show("starlink","Starlink Monitoring tab"),
   pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),
+  opt("Weather"+(S.weather.zip_name?" in "+S.weather.zip_name:""),el("button",{className:"btn",textContent:S.weather.zip||"Add ZIP Code",onclick:openPad})),gps,
   ...(SKIES[S.settings.theme]?[show("motion","Moving background")]:[]),colors)}
 let armed={key:null,until:0};
 function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
@@ -1413,6 +1638,20 @@ function net(){const i=S.internet,box=(name,big,small,cls)=>el("div",{className:
  return[el("div",{className:"grid three",style:"margin-top:14px"},box("Internet",i.up==null?"--":i.up?"Up":"Down",i.up==null?"Checking":i.up?"Checked every 10 seconds":why,i.up==null?"":"lv lv"+(i.up?0:3)),box("Response time",i.ms==null?"--":i.ms+" ms","Lower is better"),
   i.drop?box("Last dropped",hours(i.drop),i.over?"For "+lasted:"Still down, "+lasted+" so far","mid"):box("Last dropped","Never",i.since?"Since watching began, "+hours(i.since):"","mid")),
   el("div",{className:"grid three",style:"margin-top:12px"},...S.pis.map(p=>online(p.name,p.state?.system,p.error)),...(listed?[]:[online("This screen",own)]))]}
+const mild=(c,u)=>c==null?"--":Math.round(u=="F"?c*9/5+32:c)+"\u00b0",speed=(k,u)=>k==null?"--":Math.round(u=="F"?k*.621371:k)+(u=="F"?" mph":" km/h"),myUnit=()=>unit(S.pis.find(p=>p.state)?.state.unit||"F");
+function sayWeather(){const w=S.weather,r=w.reading,u=myUnit(),on=!!w.place;$("weather").hidden=!on;document.documentElement.classList.toggle("wx",on);if(on)$("weather").textContent=r?mild(r.temp,u)+u+" "+r.sky:"Weather"}
+function forecast(u){const w=S.weather,r=w.reading;u=myUnit();const head=el("div",{className:"pi"},el("h2",{textContent:w.place||"No place set"}),el("span",{className:"stat",textContent:r?"Read at "+hours(w.at):w.place?(w.problem?"":"Getting the weather"):"Add a ZIP code in Settings"}),...(w.problem?[el("span",{className:"hot",textContent:w.problem})]:[]),...(gpsWords()&&!w.gps.found?[el("span",{className:"stat",textContent:"GPS: "+gpsWords()})]:[]),el("span",{className:"stat",textContent:"Weather data by Open-Meteo.com"}));
+ if(!r)return[head];const box=(name,big,small)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big mid",textContent:big}),el("span",{className:"stat sky",textContent:small}));
+ return[head,el("div",{className:"grid three"},box("Now",mild(r.temp,u)+u,(r.sky?r.sky+", ":"")+"feels like "+mild(r.feels,u)),box("Wind",speed(r.wind,u),"Gusts to "+speed(r.gusts,u)),box("Humidity",r.humidity==null?"--":Math.round(r.humidity)+"%",r.sunrise&&r.sunset?"Sun "+hours(r.sunrise)+" to "+hours(r.sunset):"")),
+  el("div",{className:"grid days"},...r.days.map(d=>el("div",{className:"tile"},el("span",{textContent:d.day}),el("span",{className:"big",textContent:mild(d.high,u)+" / "+mild(d.low,u)}),el("span",{className:"stat sky",textContent:(d.sky||"--")+(d.rain==null?"":", "+Math.round(d.rain)+"% rain")}))))]}
+function gpsWords(){const g=S.weather.gps;return!g?"":g.found?(g.problem?g.problem+". Using the last position":"Position found"):g.problem?g.problem+(S.weather.zip?". Using the ZIP code":""):"Looking for a position"}
+// A number pad, because the touch screen may have no keyboard.
+let code="";
+function pad(){$("pad-code").textContent=code.padEnd(5,"\u2013");$("pad-yes").disabled=code.length%5;$("pad-yes").textContent=code||!S.weather.zip?"Save":"Turn Off"}
+function openPad(){code=S.weather.zip||"";$("pad-say").textContent="ZIP code for weather from Open-Meteo";$("pad").hidden=false;pad()}
+$("keys-0-9").append(...["1","2","3","4","5","6","7","8","9","Clear","0","\u232b"].map(k=>{const b=el("button",{className:"btn",textContent:k,onclick(){code=k=="Clear"?"":/\d/.test(k)?(code.length<5?code+k:code):code.slice(0,-1);pad()}});if(!/\w/.test(k))b.setAttribute("aria-label","Delete");return b}));
+$("pad-no").onclick=()=>{$("pad").hidden=true};
+$("pad-yes").onclick=async()=>{if(!code&&!S.weather.zip)return $("pad").hidden=true;$("pad-say").textContent=code?"Looking it up":"";$("pad-yes").disabled=true;if(await call("zip",{zip:code}))$("pad").hidden=true;else{$("pad-say").textContent=$("msg").textContent;$("msg").textContent="";pad()}};
 function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
  if(!r)return[head(!d.problem?note("Looking for the dish"):d.problem=="away"?note("The dish can't be reached",true):note("The dish answered in a way this version doesn't understand. Its software may have changed.",true)),
   ...(d.problem=="away"?[el("p",{style:"margin:8px 4px;max-width:640px",textContent:"Connect "+(S.system.host||"this Pi")+" to the dish's own Wi-Fi or router. The readings then show up here by themselves."})]:[])];
@@ -1423,7 +1662,7 @@ function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)
 // The Pi's own screen never scrolls. Everything shrinks a little until it fits, but buttons keep their size.
 // If that is not enough, the rest goes on another page. Phones and tablets scroll as usual.
 const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted={};document.documentElement.classList.toggle("fit",kiosk);
-function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,section,#pis,#power,#network,#starlink,#list")?blocks(e):[e])}
+function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,section,#pis,#power,#network,#starlink,#forecast,#list")?blocks(e):[e])}
 function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])"),f=fitted[v.id]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
@@ -1444,18 +1683,18 @@ function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=docu
  $("back").onclick=()=>{f.page--;fit()};$("next").onclick=()=>{f.page++;fit()}}
 addEventListener("resize",()=>{for(const k in fitted)fitted[k].since=0;fit()});document.fonts?.ready.then(fit);
 const first=()=>{for(const k in fitted)fitted[k].page=0};
-const VIEWS=["pis","power","network","starlink","settings"];
+const VIEWS=["pis","power","network","starlink","weather","settings"];
 let tab="pis";
-function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&!$("tab-"+v)?.hidden)||"pis";if(on!="settings")tab=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}$("settings").textContent=on=="settings"?"Done":"Settings";fit()}
+function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&!$("tab-"+v)?.hidden)||"pis",extra=!$("tab-"+on);if(!extra)tab=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}$("settings").textContent=extra?"Done":"Settings";fit()}
 const go=v=>{location.hash=v;first();view()};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
-$("settings").onclick=()=>go($("view-settings").hidden?"settings":tab);
+$("settings").onclick=()=>go($("settings").textContent=="Done"?tab:"settings");$("weather").onclick=()=>go($("view-weather").hidden?"weather":tab);
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();paint();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();paint();sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one. It is easiest from your phone."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("forecast").replaceChildren(...forecast(u));
  const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];
  $("tabs").classList.toggle("four",!Object.values(hide).some(Boolean));options(u);if(change.length)view();
  $("list").replaceChildren(...S.pis.map((p,i)=>{let armed=false;const move=(by,sign,words)=>{const m=el("button",{className:"btn move",textContent:sign,disabled:!S.pis[i+by],onclick:()=>call("move-pi",{id:p.id,by})});m.setAttribute("aria-label","Move "+p.name+" "+words);return m};const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,unit(p.state.unit)):p.error})),el("div",{className:"acts moves"},...(S.pis.length>1?[move(-1,"\u2191","up"),move(1,"\u2193","down")]:[]),b))}))}
@@ -1472,9 +1711,9 @@ def main():
     load(SAVE, config)
     load(ECOFLOW_SAVE, ecoflow)
     load(INTERNET_SAVE, internet)
-    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, restore_brightness): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep"))
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep"))
 
 if __name__ == "__main__": main()
 PYTHON
