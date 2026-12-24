@@ -316,6 +316,67 @@ remove_updater() {
   systemctl daemon-reload
 }
 
+# Only root may change the screen's light, so a fixed script does it. It takes one number.
+install_brightness() {
+  root_script screen-brightness.sh <<'BRIGHTNESS'
+#!/usr/bin/env bash
+# Sets how bright this Pi's own screen is. It reads one number from 10 to 100, ignores
+# anything else, and answers "ok" or the reason it will not. It never goes below 10, so the
+# screen can always be read.
+set -uo pipefail
+level=
+IFS= read -r -t 2 -n 4 level || true
+[[ "$level" =~ ^(100|[1-9][0-9])$ ]] || { echo "Brightness goes from 10 to 100."; exit 0; }
+found=no
+for light in "${BACKLIGHTS:-/sys/class/backlight}"/*; do
+  [ -e "$light/brightness" ] || continue
+  most=$(cat "$light/max_brightness")
+  value=$(( (most * level + 50) / 100 ))
+  if [ "$value" -lt 1 ]; then value=1; fi
+  echo "$value" > "$light/brightness" || { echo "This screen did not accept the new brightness."; exit 0; }
+  found=yes
+done
+if [ "$found" = yes ]; then echo ok; else echo "This screen's light can't be changed from here."; fi
+BRIGHTNESS
+  cat > /etc/systemd/system/pilibrary-brightness.socket <<'UNIT'
+[Unit]
+Description=Screen brightness, set from the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-brightness.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > /etc/systemd/system/pilibrary-brightness@.service <<'UNIT'
+[Unit]
+Description=Screen brightness, set from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/screen-brightness.sh
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+UNIT
+  systemctl daemon-reload
+  systemctl enable pilibrary-brightness.socket
+  systemctl restart pilibrary-brightness.socket
+}
+remove_brightness() {
+  remove_socket brightness
+  rm -f /opt/pi-library/screen-brightness.sh
+}
+
 [ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
 owner="${SUDO_USER:-root}"
 [ "$owner" != root ] || fail "run this from your normal account, not as root."
@@ -328,6 +389,7 @@ as_owner() { sudo -u "$owner" -H "$@"; }
 if [ "${1:-}" = --uninstall ]; then
   say "Removing it, with its list of Pis"
   remove_service
+  remove_brightness
   remove_updater
   rm -f "$opener" "$keys"
   as_owner rm -rf "$home/.config/pi-library"
@@ -349,6 +411,7 @@ chmod 600 "/etc/pi-library/$id.env"
 echo "$owner" > "/etc/pi-library/$id.owner"  # updates from the screen need it
 
 install_updater
+install_brightness
 install_service "Command center" no-pins pi-library <<'PYTHON'
 import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
 from urllib.parse import parse_qs
@@ -409,7 +472,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.11"  # goes up with every release of this project
+VERSION = "1.12"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -698,7 +761,7 @@ import http.client, secrets, urllib.error, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
-config = {"pis": [], "next": 1, "updates": {}}  # updates: Pi id -> how its last update went
+config = {"pis": [], "next": 1, "updates": {}, "brightness": 100}  # updates: Pi id -> how its last update went
 rebooting = {}  # Pi id -> when it was asked
 updating = {}  # Pi id -> when its control panel was last seen updating itself
 running = set()  # Pi ids with an update going on
@@ -1024,6 +1087,50 @@ def internet_state():
     drop, back = internet["drop"], internet["back"]
     return {**internet_now, "since": when(internet["since"]), "drop": when(drop), "minutes": None if not drop else round(((back or time.time()) - drop) / 60, 1), "over": bool(back)}
 
+# How bright this Pi's own screen is. Ribbon screens have a light that Linux can dim. For
+# any other screen the page darkens its own picture instead.
+BACKLIGHTS, BRIGHTNESS_SOCKET = "/sys/class/backlight", RUN + "/pi-library-brightness.sock"
+brightness_turn = threading.Lock()  # one change at a time, so the last one wins
+
+def backlight():
+    """How bright the screen's light is, in percent. None if it can't be changed from here."""
+    if not os.path.exists(BRIGHTNESS_SOCKET): return None
+    for light in sorted(glob.glob(BACKLIGHTS + "/*")):
+        try:
+            with open(light + "/brightness") as now, open(light + "/max_brightness") as most: return max(1, min(100, round(100 * int(now.read()) / int(most.read()))))
+        except (OSError, ValueError, ZeroDivisionError): pass
+    return None
+
+def screen_state():
+    light = backlight()
+    return {"level": config["brightness"] if light is None else light, "light": light is not None}
+
+def send_brightness(level):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4); s.connect(BRIGHTNESS_SOCKET); s.sendall(f"{level}\n".encode()); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"The brightness could not be changed ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "The brightness could not be changed.")
+
+def set_brightness(q):
+    level = q.get("level")
+    if type(level) is not int or not 10 <= level <= 100: raise Bad("Brightness goes from 10 to 100.")
+    with brightness_turn:
+        if backlight() is not None: send_brightness(level)
+        with lock:
+            config["brightness"] = level
+            if q.get("done"): save(SAVE, config)  # not at every step of the slider, to spare the SD card
+
+def restore_brightness():
+    """Not every screen remembers its brightness when the Pi restarts."""
+    for _ in range(10):
+        if backlight() is not None: break
+        time.sleep(3)  # the screen may show up after this program
+    else: return
+    try:
+        if config["brightness"] != 100 or backlight() < 10: send_brightness(config["brightness"])
+    except Bad as error: print("brightness:", error, flush=True)
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -1048,7 +1155,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -1061,21 +1168,28 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/32));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
-.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
+.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
+#dim{display:flex;align-items:center;gap:8px;flex:0 1 230px;min-width:110px;margin-left:auto}#dim svg{flex:none}#dim #level{width:100%;min-width:0;min-height:0;height:var(--tap,44px);padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}@media(max-width:600px){.fit #date{display:none}}
 #pages{display:none}.fit #pages.on{display:flex;flex:none;justify-content:space-between;align-items:center;gap:12px;padding:0 14px 8px}#pages .btn:disabled{visibility:hidden}
 .mid{font-size:28px}.net{justify-content:start;gap:6px}.both{display:flex;justify-content:space-between;gap:10px;font-size:22px;margin-bottom:4px}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}.fit #msg{position:fixed;z-index:2;top:0;left:0;right:130px;min-height:54px;margin:0;padding:6px 14px;display:flex;align-items:center;background:#1b0a10;font-size:clamp(14px,2.4vw,18px);line-height:1.2}.fit #msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button></div></header><main><p id="msg" role="status"></p>
+</style></head><body><header><div id="time"></div><div id="date"></div><label id="dim" hidden><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1"/></svg><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
 <div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><script>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
 async function call(path,body){busy=true;try{const r=await fetch("/"+path,body?{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify(body)}:{}),j=await r.json();if(!r.ok)throw Error(j.error);S=j;if(path!="state"||offline)$("msg").textContent="";offline=false;draw();return true}
- catch(e){offline=e instanceof TypeError;$("msg").textContent=offline?"The command center is not answering.":e.message;return false}finally{busy=false;fit()}}
+ catch(e){offline=e instanceof TypeError;$("msg").textContent=offline?"The command center is not answering.":e.message;return false}finally{busy=false;if(path!="brightness")fit()}}
+// The slider is only on the Pi's own screen. It sends one step at a time, and always the last one.
+let sliding=false,wanted=null,sending=false;
+function dimmer(){if(!kiosk||!S.screen)return;$("dim").hidden=false;if(!sliding&&!sending)$("level").value=S.screen.level;$("shade").style.opacity=S.screen.light?0:(100-$("level").value)/100*.85}
+async function dim(done){wanted={level:+$("level").value,done};if(S.screen&&!S.screen.light)dimmer();if(sending)return;sending=true;while(wanted){const next=wanted;wanted=null;if(!await call("brightness",next))break}sending=false;dimmer()}
+$("level").oninput=()=>{sliding=true;dim(false)};// Sliding back to where it started gives no change event, so letting go counts too.
+$("level").onchange=$("level").onpointerup=$("level").onpointercancel=()=>{if(sliding){sliding=false;dim(true)}};
 const temp=(c,u)=>c==null?"--":Math.round((u=="F"?c*9/5+32:c)*10)/10+"\u00b0"+u;
 const up=s=>s>=172800?Math.floor(s/86400)+" days":s>=7200?Math.floor(s/3600)+" hours":Math.floor(s/60)+" minutes";
 function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,value}),name=el("span",{textContent:d.name});
@@ -1156,7 +1270,7 @@ const VIEWS=["pis","power","network"];
 function view(){const on=VIEWS.find(v=>location.hash=="#"+v)||"pis";for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden";fit()}
 for(const v of VIEWS)$("tab-"+v).onclick=()=>{location.hash=v;first();view()};
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;dimmer();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
@@ -1172,9 +1286,9 @@ def main():
     load(SAVE, config)
     load(ECOFLOW_SAVE, ecoflow)
     load(INTERNET_SAVE, internet)
-    for job in (watch_ecoflow, watch_internet, watch_newest): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow}, only_here=("ecoflow",))
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness}, only_here=("ecoflow", "brightness"))
 
 if __name__ == "__main__": main()
 PYTHON
