@@ -44,9 +44,9 @@
  {
   "id": "command-center",
   "name": "Command center",
-  "version": "1.13",
+  "version": "1.14",
   "group": "Pins and sensors",
-  "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. A slider sets the screen's brightness. Other tabs show an EcoFlow Delta 3 Max Plus, and your internet and network connections.",
+  "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. A slider sets the screen's brightness. Other tabs show an EcoFlow Delta 3 Max Plus, your internet and network connections, and a Starlink dish.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
   "time": "About 10 minutes on a Pi 3",
   "after": "Open the address it prints on your phone, accept this Pi's own certificate the first time, and add each Pi with its address and control panel password. Restart this Pi and the dashboard fills its screen.",

@@ -472,7 +472,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.13"  # goes up with every release of this project
+VERSION = "1.14"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -757,11 +757,11 @@ def serve(page, state, actions, only_here=()):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center"
-import http.client, secrets, urllib.error, urllib.request
+import http.client, math, secrets, struct, urllib.error, urllib.request
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
-config = {"pis": [], "next": 1, "updates": {}, "brightness": 100}  # updates: Pi id -> how its last update went
+config = {"pis": [], "next": 1, "updates": {}, "brightness": 100, "settings": {}}  # updates: Pi id -> how its last update went
 rebooting = {}  # Pi id -> when it was asked
 updating = {}  # Pi id -> when its control panel was last seen updating itself
 running = set()  # Pi ids with an update going on
@@ -909,6 +909,18 @@ def move_pi(q):
         pis[at], pis[at + by] = pis[at + by], pis[at]
         save(SAVE, config)
 
+# What the Settings page can choose. The first choice is what you get until you change it.
+SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30)}
+
+def setting(name): return config["settings"].get(name, SETTINGS[name][0])
+
+def set_setting(q):
+    name, value = q.get("name"), q.get("value")
+    if name not in SETTINGS or not any(type(value) is type(choice) and value == choice for choice in SETTINGS[name]): raise Bad("That is not one of the choices.")
+    with lock:
+        config["settings"][name] = value
+        save(SAVE, config)
+
 def set_value(q):
     with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("pi")), None)
     if not pi: raise Bad("That Pi is no longer here.")
@@ -1038,7 +1050,8 @@ def look_at_ecoflow():
 
 def watch_ecoflow():
     while True:
-        try: look_at_ecoflow()
+        try:
+            if setting("power"): look_at_ecoflow()  # not while its tab is hidden
         except Exception as error: print("ecoflow:", type(error).__name__, flush=True)
         time.sleep(ECOFLOW_EVERY)
 
@@ -1103,6 +1116,7 @@ def internet_state():
 # any other screen the page darkens its own picture instead.
 BACKLIGHTS, BRIGHTNESS_SOCKET = "/sys/class/backlight", RUN + "/pi-library-brightness.sock"
 brightness_turn = threading.Lock()  # one change at a time, so the last one wins
+asleep = {"from": None}  # how bright the screen was before it dimmed itself, or None while it is awake
 
 def backlight():
     """How bright the screen's light is, in percent. None if it can't be changed from here."""
@@ -1114,8 +1128,8 @@ def backlight():
     return None
 
 def screen_state():
-    light = backlight()
-    return {"level": config["brightness"] if light is None else light, "light": light is not None}
+    light, before = backlight(), asleep["from"]
+    return {"level": before or light or config["brightness"], "light": light is not None, "asleep": before is not None}
 
 def send_brightness(level):
     try:
@@ -1129,9 +1143,19 @@ def set_brightness(q):
     if type(level) is not int or not 10 <= level <= 100: raise Bad("Brightness goes from 10 to 100.")
     with brightness_turn:
         if backlight() is not None: send_brightness(level)
+        asleep["from"] = None
         with lock:
             config["brightness"] = level
             if q.get("done"): save(SAVE, config)  # not at every step of the slider, to spare the SD card
+
+def set_sleep(q):
+    """Dims the screen when nobody has touched it for a while, and brings it back."""
+    if type(q.get("on")) is not bool: raise Bad("The screen is either asleep or awake.")
+    with brightness_turn:
+        light, before = backlight(), asleep["from"]
+        if q["on"] == (before is not None): return
+        if light is not None: send_brightness(10 if q["on"] else before)
+        asleep["from"] = (light or config["brightness"]) if q["on"] else None
 
 def restore_brightness():
     """Not every screen remembers its brightness when the Pi restarts."""
@@ -1140,8 +1164,94 @@ def restore_brightness():
         time.sleep(3)  # the screen may show up after this program
     else: return
     try:
-        if config["brightness"] != 100 or backlight() < 10: send_brightness(config["brightness"])
+        if config["brightness"] != 100 or backlight() <= 10: send_brightness(config["brightness"])
     except Bad as error: print("brightness:", error, flush=True)
+
+# Reads a Starlink dish over its own network. SpaceX does not document this. The field numbers
+# are from the dish's own description of its messages, and stayed the same in all 93 software
+# versions from October 2024 to November 2026.
+STARLINK_DISH = "http://192.168.100.1:9200"
+STARLINK_EVERY = 5  # seconds
+# The one request this program can send: "get status". The dish also takes commands, but none are here.
+STARLINK_ASK = b"\0\0\0\0\3" + b"\xe2\x3e\x00"
+STARLINK_DOWN = {1: "The dish is starting up", 2: "The dish is stowed", 3: "The dish is too hot and has shut down", 4: "Searching for satellites", 5: "No satellites in view", 6: "Something blocks the dish's view",
+                 7: "No signal from the satellite", 8: "The satellite link is up, but nothing answers", 9: "The dish is moving into position", 10: "Testing the cable", 11: "The dish is asleep", 13: "Searching the sky", 14: "The dish is not allowed to transmit"}
+STARLINK_REFUSED = {2: "No active Starlink account", 3: "Too far from the service address", 4: "Not allowed at sea on this plan", 6: "Starlink does not work in this country", 7: "The plan's data is used up", 8: "Service is off in this area", 10: "Roaming is not allowed here on this plan",
+                    11: "The dish does not know where it is", 12: "The Starlink account is disabled", 13: "The dish's software is too old", 14: "Moving too fast for this plan", 16: "Starlink does not work in this area", 17: "Outside the plan's home region"}
+STARLINK_ALERTS = {1: "The dish's motors are stuck", 2: "The dish is too hot and has shut down", 3: "The dish is hot and has slowed down", 5: "The dish is not standing upright", 6: "Slow network cable", 18: "Slow network cable", 10: "The power supply is hot and has slowed down",
+                   12: "Moving, but the plan does not allow it", 15: "Moving too fast for this plan", 17: "The signal is weaker than expected", 20: "Water in the dish", 21: "Water in the router", 23: "The network cable is not connected"}
+STARLINK_NOTES = {8: "A software update is waiting for a restart", 9: "Heating to melt snow", 11: "Saving power"}
+starlink_seen = {"reading": None, "at": 0, "error": None}  # "at" counts from when the Pi started
+
+class StarlinkError(Exception): pass
+
+def message(data):
+    """The fields of one protobuf message: number -> value. Numbers stay as they are, the rest is bytes."""
+    fields, at = {}, 0
+    def number():
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = data[at]; at += 1
+            value |= (byte & 127) << shift; shift += 7
+            if byte < 128: return value
+            if shift > 63: raise ValueError("number too long")
+    while at < len(data):
+        key = number()
+        kind = key & 7
+        if kind == 0: value = number()
+        elif kind in (1, 2, 5):
+            size = {1: 8, 5: 4}.get(kind) or (number() if kind == 2 else 0)
+            value = data[at:at + size]; at += size
+            if len(value) != size: raise ValueError("cut short")
+        else: raise ValueError("unknown kind of field")
+        fields[key >> 3] = value
+    return fields
+
+def ask_starlink():
+    """The dish speaks HTTP/2, which curl can and Python's own library can't."""
+    try:
+        got = subprocess.run(["curl", "-sS", "--http2-prior-knowledge", "--noproxy", "*", "--connect-timeout", "3", "--max-time", "5", "-H", "Content-Type: application/grpc", "-H", "TE: trailers",
+                              "--data-binary", "@-", STARLINK_DISH + "/SpaceX.API.Device.Device/Handle"], input=STARLINK_ASK, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired): got = None
+    if not got or got.returncode in (5, 6, 7, 28): raise StarlinkError("away")
+    body = got.stdout
+    if got.returncode or len(body) < 5 or body[0] or len(body) != 5 + int.from_bytes(body[1:5], "big"): raise StarlinkError("odd")
+    return body[5:]
+
+def starlink_reading(data):
+    """Fields that are zero or off are left out by the dish."""
+    status = message(message(data)[2004])
+    part = lambda n: message(status.get(n, b""))
+    def real(fields, n):
+        value = struct.unpack("<f", fields.get(n, bytes(4)))[0]
+        return value if math.isfinite(value) and value >= 0 else None
+    share = lambda v: None if v is None else round(100 * min(v, 1), 1)
+    alerts, sky, info = part(1005), part(1004), part(1)
+    refused = STARLINK_REFUSED.get(status.get(1024))
+    down = STARLINK_DOWN.get(part(1014).get(1), "No connection to Starlink") if 1014 in status else None
+    latency = real(status, 1009)
+    return {"online": not (down or refused), "why": refused or down, "down": real(status, 1007), "up": real(status, 1008), "ms": round(latency) if latency else None, "lost": share(real(status, 1003)),
+            "blocked": share(real(sky, 1)), "blocked_now": bool(sky.get(5)), "uptime": part(2).get(1, 0), "software": re.sub(r"[^\w.-]", "", info.get(3, b"").decode(errors="replace"))[:40],
+            "alerts": list(dict.fromkeys(words for n, words in STARLINK_ALERTS.items() if alerts.get(n))), "notes": [words for n, words in STARLINK_NOTES.items() if alerts.get(n)]}
+
+def look_at_starlink():
+    try: starlink_seen.update(reading=starlink_reading(ask_starlink()), at=time.monotonic(), error=None)
+    except StarlinkError as error: starlink_seen["error"] = str(error)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, struct.error): starlink_seen["error"] = "odd"
+
+def watch_starlink():
+    while True:
+        if setting("starlink"): look_at_starlink()
+        else: starlink_seen.update(reading=None, at=0, error=None)
+        time.sleep(STARLINK_EVERY if setting("starlink") else 1)
+
+def starlink_state():
+    """None while the tab is switched off."""
+    if not setting("starlink"): return None
+    seen = dict(starlink_seen)
+    fresh = seen["reading"] and time.monotonic() - seen["at"] < 20  # one missed answer is nothing to show
+    return {"reading": seen["reading"] if fresh else None, "problem": None if fresh else seen["error"]}
 
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
@@ -1167,7 +1277,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -1180,18 +1290,22 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:#e02a5c}
 .steps .big{font-size:22px;white-space:nowrap}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:#e02a5c}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:#7d0a29;color:#ffdfe7;cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/32));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
-.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
-#dim{display:flex;align-items:center;gap:8px;flex:0 1 230px;min-width:110px;margin-left:auto}#dim svg{flex:none}#dim #level{width:100%;min-width:0;min-height:0;height:var(--tap,44px);padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}@media(max-width:600px){.fit #date{display:none}}
+.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .grid:not(.three,.opts){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
+.grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:#e02a5c}
+#dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#asleep{position:fixed;inset:0;z-index:10}
 @media(max-width:600px){html:not(.fit) .row{flex-wrap:wrap}}.moves{flex:none;flex-wrap:nowrap;gap:8px}.move{min-width:48px;font-size:22px}.move:disabled{opacity:.3;cursor:default}
+.part{font-size:22px;margin:12px 4px 4px}
+.fit #tabs.four button{font-size:min(17px,calc((100vw - 120px)/42))}@media(max-width:700px){.fit #tabs.four button{white-space:normal;font-size:12px;line-height:1.1}}
 #pages{display:none}.fit #pages.on{display:flex;flex:none;justify-content:space-between;align-items:center;gap:12px;padding:0 14px 8px}#pages .btn:disabled{visibility:hidden}
 .mid{font-size:28px}.net{justify-content:start;gap:6px}.both{display:flex;justify-content:space-between;gap:10px;font-size:22px;margin-bottom:4px}.small{min-height:44px;font-size:16px;align-self:center}.sure{background:#ffd166;color:#2a1600}.alert{background:#ffd166;color:#2a1600}input{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 12px;width:100%;-webkit-user-select:text;user-select:text}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;align-items:end;max-width:900px;margin:12px 4px}label{display:grid;gap:4px;font-size:16px}
 #msg{color:#ffd166;font-weight:700;margin:8px 4px}#msg:empty{display:none}.fit #msg{position:fixed;z-index:2;top:0;left:0;right:130px;min-height:54px;margin:0;padding:6px 14px;display:flex;align-items:center;background:#1b0a10;font-size:clamp(14px,2.4vw,18px);line-height:1.2}.fit #msg:empty{display:none}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:2px}.row .btn{flex:none}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 4px;max-width:900px}
-</style></head><body><header><div id="time"></div><div id="date"></div><label id="dim" hidden><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1"/></svg><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label><button class="btn" id="edit">Edit Pis</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button></div></header><main><p id="msg" role="status"></p>
-<div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><section id="manage" hidden><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section>
-<div id="pis"></div></div>
+</style></head><body><header><div id="time"></div><div id="date"></div><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button></div></header><main><p id="msg" role="status"></p>
+<div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><script>
+<div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
+<div id="view-settings" class="view" role="region" aria-label="Settings" hidden><section><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></section><section id="manage"><h2 class="part">Edit Pis</h2><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section></div>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><div id="asleep" hidden></div><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
@@ -1199,7 +1313,7 @@ async function call(path,body){busy=true;try{const r=await fetch("/"+path,body?{
  catch(e){offline=e instanceof TypeError;$("msg").textContent=offline?"The command center is not answering.":e.message;return false}finally{busy=false;if(path!="brightness")fit()}}
 // The slider is only on the Pi's own screen. It sends one step at a time, and always the last one.
 let sliding=false,wanted=null,sending=false;
-function dimmer(){if(!kiosk||!S.screen)return;$("dim").hidden=false;if(!sliding&&!sending)$("level").value=S.screen.level;$("shade").style.opacity=S.screen.light?0:(100-$("level").value)/100*.85}
+function dimmer(){if(!kiosk||!S.screen)return;$("dim").hidden=false;if(!sliding&&!sending)$("level").value=S.screen.level;$("shade").style.opacity=S.screen.light?0:(100-(S.screen.asleep?10:$("level").value))/100*.85;$("asleep").hidden=!S.screen.asleep}
 async function dim(done){wanted={level:+$("level").value,done};if(S.screen&&!S.screen.light)dimmer();if(sending)return;sending=true;while(wanted){const next=wanted;wanted=null;if(!await call("brightness",next))break}sending=false;dimmer()}
 $("level").oninput=()=>{sliding=true;dim(false)};// Sliding back to where it started gives no change event, so letting go counts too.
 $("level").onchange=$("level").onpointerup=$("level").onpointercancel=()=>{if(sliding){sliding=false;dim(true)}};
@@ -1209,11 +1323,20 @@ function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,va
  if(d.kind=="switch"){const b=el("button",{className:"tile",onclick:()=>set(v?0:100)},name,el("span",{className:"big",textContent:v==null?"--":v?"On":"Off"}));b.setAttribute("aria-pressed",!!v);return b}
  if(d.kind=="speed"){const step=n=>{const b=el("button",{className:"btn",textContent:n>0?"+":"\u2212",onclick:()=>set(Math.max(0,Math.min(100,(v||0)+n)))});b.setAttribute("aria-label",d.name+(n>0?" faster":" slower"));return b};return el("div",{className:"tile"+(v?" on":"")},name,el("div",{className:"steps"},step(-25),el("span",{className:"big",textContent:v==null?"--":v?v+"%":"Off"}),step(25)))}
  const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words}))}
+const unit=own=>S.settings.unit||own;
+const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
+// Settings: a switch for each tab, and a row of choices for the rest.
+function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>el("div",{className:"opt"},el("span",{textContent:words}),el("div",{},...k));
+ const show=(name,words)=>{const on=S.settings[name],b=el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)});b.setAttribute("role","switch");b.setAttribute("aria-checked",on);b.setAttribute("aria-label",words);return opt(words,b)};
+ const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=el("button",{className:"btn",textContent:t,onclick:set(name,value)});b.setAttribute("aria-pressed",value===now);b.setAttribute("aria-label",words+": "+t);return b}));
+ for(const e of[...$("opts").children])if(e!=$("dim"))e.remove();  // the slider may be under a finger, so it stays
+ $("opts").append(...(kiosk?[pick("idle","Dim after",S.settings.idle,[0,"Off"],[5,"5 Min"],[15,"15 Min"],[30,"30 Min"])]:[]),show("power","EcoFlow Power Monitoring tab"),show("network","Network Monitoring tab"),show("starlink","Starlink Monitoring tab"),
+  pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]))}
 let armed={key:null,until:0};
 function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
  b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
 function updater(id,s){const p0=S.pis.find(p=>p.id==id),up=s.update,own=!id||S.system.id&&s.id==S.system.id,apps=[[id,s.app]],out=[];if(id&&own)apps.push([0,S.system.app]);
- const note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:t}));
+ const note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:hours(t)}));
  if(up?.text)note(up.text,up.state=="failed");if(up?.restart)note("Reboot to finish",true);for(const[,a]of apps)if(a?.text)note(a.text,a.state=="failed");
  if(p0&&!p0.encrypted)note("Not encrypted yet. Update Control Panel on this Pi",true);
  if(up?.state=="running"||apps.some(([,a])=>a?.state=="running"))return out;
@@ -1242,7 +1365,7 @@ function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>
  if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...(id?[version("Control panel","control-panel",s.version)]:[]),...(!id||S.system.id&&s.id==S.system.id?[version("Command center","command-center",S.system.version)]:[]),...updater(id,s))}
 const lasts=m=>m>=2880?Math.round(m/1440)+" days":m>=60?Math.floor(m/60)+"h"+(m%60?" "+Math.round(m%60)+"m":""):Math.round(m)+" min";
 function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e.reading,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),w=v=>v==null?"--":v+" W";
- const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+e.at})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]))];
+ const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+hours(e.at)})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]))];
  if(r){const low=r.battery==null?0:r.battery<=10?3:r.battery<=20?1:0,way={charging:"Charging",discharging:"In use",idle:"Idle"}[r.way]||"";
   out.push(el("div",{className:"grid three"},box("Battery",r.battery==null?"--":r.battery+"%",(low?(low==3?"Very Low. ":"Low. "):"")+way,r.battery==null?"":"lv lv"+low),box(r.way=="charging"?"Full in":"Time left",r.minutes?lasts(r.minutes):"--"),box("Power in",w(r.in)),box("Power out",w(r.out)),box("From the wall",w(r.wall)),box("From solar",w(r.solar))))}
  out.push(el("div",{className:"acts",style:"margin:16px 4px"},sureButton(0,"remove-ecoflow","Remove EcoFlow Keys","Tap Again To Remove")));return out}
@@ -1253,12 +1376,19 @@ function online(name,s,error){const n=s?.network,off=!s&&/^Not answering/.test(e
 function net(){const i=S.internet,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),el("span",{className:"stat",textContent:small})),own=S.system,listed=own.id&&S.pis.some(p=>p.state?.system.id==own.id);
  const why={up:"Your router still answers, so the problem is beyond it",down:"Your router does not answer either",none:"This screen's Pi has no network connection"}[i.router]||"",lasted=i.minutes==null?"":i.minutes<1?"less than a minute":lasts(i.minutes);
  return[el("div",{className:"grid three",style:"margin-top:14px"},box("Internet",i.up==null?"--":i.up?"Up":"Down",i.up==null?"Checking":i.up?"Checked every 10 seconds":why,i.up==null?"":"lv lv"+(i.up?0:3)),box("Response time",i.ms==null?"--":i.ms+" ms","Lower is better"),
-  i.drop?box("Last dropped",i.drop,i.over?"For "+lasted:"Still down, "+lasted+" so far","mid"):box("Last dropped","Never",i.since?"Since watching began, "+i.since:"","mid")),
+  i.drop?box("Last dropped",hours(i.drop),i.over?"For "+lasted:"Still down, "+lasted+" so far","mid"):box("Last dropped","Never",i.since?"Since watching began, "+hours(i.since):"","mid")),
   el("div",{className:"grid three",style:"margin-top:12px"},...S.pis.map(p=>online(p.name,p.state?.system,p.error)),...(listed?[]:[online("This screen",own)]))]}
+function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
+ if(!r)return[head(!d.problem?note("Looking for the dish"):d.problem=="away"?note("The dish can't be reached",true):note("The dish answered in a way this version doesn't understand. Its software may have changed.",true)),
+  ...(d.problem=="away"?[el("p",{style:"margin:8px 4px;max-width:640px",textContent:"Connect "+(S.system.host||"this Pi")+" to the dish's own Wi-Fi or router. The readings then show up here by themselves."})]:[])];
+ const box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),share=v=>v==null?"--":v+"%";
+ return[head(note("On for "+up(r.uptime)),...(r.software?[note("Software "+r.software)]:[]),...r.notes.map(t=>note(t)),...r.alerts.map(t=>note(t,true))),
+  el("div",{className:"grid three"},box("Starlink",r.online?"Online":"Offline",r.why||"","lv lv"+(r.online?0:3)),box("Receiving",rate(r.down),"In use right now","mid"),box("Sending",rate(r.up),"In use right now","mid"),
+   box("Response time",r.ms==null?"--":r.ms+" ms","Lower is better"),box("Lost right now",share(r.lost),"Test signals without an answer"),box("Blocked view",share(r.blocked),r.blocked_now?"Something is in the way now":"Of the sky the dish looks at",r.blocked_now?"lv lv3":""))]}
 // The Pi's own screen never scrolls. Everything shrinks a little until it fits, but buttons keep their size.
 // If that is not enough, the rest goes on another page. Phones and tablets scroll as usual.
 const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted={};document.documentElement.classList.toggle("fit",kiosk);
-function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,section,#pis,#power,#network,#list")?blocks(e):[e])}
+function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,section,#pis,#power,#network,#starlink,#list")?blocks(e):[e])}
 function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])"),f=fitted[v.id]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
@@ -1267,7 +1397,7 @@ function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=docu
  if(z<f.z||z==1)f.since=z<1?Date.now():0;f.z=z;if(at(z)){f.page=0;return}
  $("pages").classList.add("on");const all=blocks(v),space=room();
  const split=z=>{v.style.setProperty("--z",z);const spot=all.map(e=>e.getBoundingClientRect()),pages=[];let page=null,top=0,extra=0,title=null;
-  all.forEach((e,i)=>{const head=e.matches(".pi"),end=spot[head&&all[i+1]?.matches(".tile")?i+1:i].bottom;
+  all.forEach((e,i)=>{const head=e.matches(".pi,.part"),end=spot[head&&all[i+1]?.matches(".tile,.row")?i+1:i].bottom;
    if(!page||end-top+extra>space&&!(!head&&page.length==1&&page[0]===title)){const again=page&&!head&&title!=null&&e.matches(".tile");
     page=again?[title]:[];pages.push(page);extra=again?spot[title].height+18*z:12*z;top=spot[i].top}
    if(head)title=i;page.push(i)});return pages};
@@ -1279,19 +1409,27 @@ function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=docu
  $("back").onclick=()=>{f.page--;fit()};$("next").onclick=()=>{f.page++;fit()}}
 addEventListener("resize",()=>{for(const k in fitted)fitted[k].since=0;fit()});document.fonts?.ready.then(fit);
 const first=()=>{for(const k in fitted)fitted[k].page=0};
-const VIEWS=["pis","power","network"];
-function view(){const on=VIEWS.find(v=>location.hash=="#"+v)||"pis";for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v).setAttribute("aria-selected",v==on)}$("edit").style.visibility=on=="pis"?"":"hidden";fit()}
-for(const v of VIEWS)$("tab-"+v).onclick=()=>{location.hash=v;first();view()};
+const VIEWS=["pis","power","network","starlink","settings"];
+let tab="pis";
+function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&!$("tab-"+v)?.hidden)||"pis";if(on!="settings")tab=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}$("settings").textContent=on=="settings"?"Done":"Settings";fit()}
+const go=v=>{location.hash=v;first();view()};
+for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
+$("settings").onclick=()=>go($("view-settings").hidden?"settings":tab);
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=S.time;$("date").textContent=S.date;dimmer();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.ecoflow,S.internet,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u="F";
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
-  u=p.state.unit;kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
- if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Edit Pis to add one. It is easiest from your phone."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());
- $("list").replaceChildren(...S.pis.map((p,i)=>{let armed=false;const move=(by,sign,words)=>{const m=el("button",{className:"btn move",textContent:sign,disabled:!S.pis[i+by],onclick:()=>call("move-pi",{id:p.id,by})});m.setAttribute("aria-label","Move "+p.name+" "+words);return m};const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,p.state.unit):p.error})),el("div",{className:"acts moves"},...(S.pis.length>1?[move(-1,"\u2191","up"),move(1,"\u2193","down")]:[]),b))}))}
-$("edit").onclick=()=>{$("manage").hidden=!$("manage").hidden;$("edit").textContent=$("manage").hidden?"Edit Pis":"Done";if(kiosk)$("pis").hidden=!$("manage").hidden;first();fit()};
+  u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
+ if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one. It is easiest from your phone."}));
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());
+ const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];
+ $("tabs").classList.toggle("four",!Object.values(hide).some(Boolean));options(u);if(change.length)view();
+ $("list").replaceChildren(...S.pis.map((p,i)=>{let armed=false;const move=(by,sign,words)=>{const m=el("button",{className:"btn move",textContent:sign,disabled:!S.pis[i+by],onclick:()=>call("move-pi",{id:p.id,by})});m.setAttribute("aria-label","Move "+p.name+" "+words);return m};const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,unit(p.state.unit)):p.error})),el("div",{className:"acts moves"},...(S.pis.length>1?[move(-1,"\u2191","up"),move(1,"\u2193","down")]:[]),b))}))}
 $("f").onsubmit=async e=>{e.preventDefault();if(await call("add-pi",Object.fromEntries(new FormData($("f")))))$("f").reset()};
-call("state");setInterval(()=>{if(!busy)call("state")},2000);
+// Dims after a while without a touch. The touch that wakes the screen presses nothing else.
+let touched=Date.now();for(const e of["pointerdown","pointermove","keydown"])addEventListener(e,()=>{touched=Date.now()},{capture:true,passive:true});
+const wake=()=>{touched=Date.now();if(S.screen.asleep)call("sleep",{on:false})};$("asleep").onclick=wake;$("asleep").onpointerup=()=>setTimeout(wake,80);addEventListener("keydown",()=>{if(S?.screen?.asleep)wake()});
+function idle(){if(!kiosk||!S?.settings?.idle||S.screen.asleep||Date.now()-touched<S.settings.idle*60000)return false;touched=Date.now();call("sleep",{on:true});return true}
+call("state");setInterval(()=>{if(!busy&&!idle())call("state")},2000);
 </script></body></html>
 """
 
@@ -1299,9 +1437,9 @@ def main():
     load(SAVE, config)
     load(ECOFLOW_SAVE, ecoflow)
     load(INTERNET_SAVE, internet)
-    for job in (watch_ecoflow, watch_internet, watch_newest, restore_brightness): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness}, only_here=("ecoflow", "brightness"))
+    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep"))
 
 if __name__ == "__main__": main()
 PYTHON
