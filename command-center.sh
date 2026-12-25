@@ -501,6 +501,186 @@ remove_gps() {
   rm -f /opt/pi-library/gps-location.py
 }
 
+# Only root may change the Wi-Fi, so a fixed script does it. It can list, join and forget networks.
+install_wifi() {
+  root_script wifi-helper.py <<'WIFI'
+"""Lists, joins and forgets Wi-Fi networks on this Pi through NetworkManager. It reads one
+line of JSON, checks every part of it, and answers with one line. The password never appears
+in a command, where other programs could see it, or in the log."""
+import json, os, re, subprocess, sys, uuid
+
+FOLDER = os.environ.get("CONNECTIONS", "/etc/NetworkManager/system-connections")
+
+class Stop(Exception): pass
+
+def nmcli(*words, wait=20):
+    try: return subprocess.run(["nmcli", "-e", "no", *words], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=wait, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C.UTF-8"})
+    except FileNotFoundError: raise Stop("This Pi does not use NetworkManager, so its Wi-Fi can't be changed from here")
+    except subprocess.TimeoutExpired: raise Stop("The Wi-Fi took too long to answer")
+
+def ready():
+    done = nmcli("-t", "-f", "TYPE,STATE", "device")
+    if done.returncode: raise Stop("This Pi does not use NetworkManager, so its Wi-Fi can't be changed from here")
+    states = [line.split(":", 1)[1] for line in done.stdout.splitlines() if line.startswith("wifi:")]
+    if not states: raise Stop("No Wi-Fi was found on this Pi")
+    if all(state == "unmanaged" for state in states): raise Stop("This Pi's Wi-Fi is managed by something else, so it can't be changed from here")
+    if nmcli("radio", "wifi").stdout.strip() == "disabled" or all(state == "unavailable" for state in states): raise Stop("Wi-Fi is switched off on this Pi")
+
+def saved():
+    """Each saved network: its id, its name, and whether it is in use."""
+    active = {line.split(":")[0] for line in nmcli("-t", "-f", "UUID,TYPE", "connection", "show", "--active").stdout.splitlines()}
+    found = []
+    for line in nmcli("-t", "-f", "UUID,TYPE", "connection", "show").stdout.splitlines():
+        name, kind = line.split(":", 1)
+        if kind != "802-11-wireless": continue
+        about = nmcli("-g", "802-11-wireless.mode,802-11-wireless.ssid", "connection", "show", name).stdout.split("\n")
+        if len(about) > 1 and about[0] in ("", "infrastructure") and about[1]: found.append({"id": name, "ssid": about[1], "on": name in active})
+    return found
+
+def kind_of(security):
+    if not security or security == "--": return "open"
+    if "802.1X" in security or "WPA" not in security: return "other"  # needs more than a password, or is too old to be safe
+    return "wpa3" if "WPA3" in security and not re.search(r"WPA[12]", security) else "wpa"
+
+def look(rescan):
+    done = nmcli("-t", "-f", "SIGNAL,SECURITY,SSID", "device", "wifi", "list", "--rescan", rescan, wait=40)
+    if done.returncode: raise Stop("The Wi-Fi could not be searched")
+    near = {}
+    for line in done.stdout.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) < 3 or not parts[2].strip() or not parts[0].isdigit(): continue
+        if int(parts[0]) > near.get(parts[2], {"signal": -1})["signal"]: near[parts[2]] = {"signal": int(parts[0]), "kind": kind_of(parts[1])}
+    return near
+
+def networks():
+    ready()
+    near, known = look("yes"), {}
+    for one in saved(): known[one["ssid"]] = known.get(one["ssid"], False) or one["on"]
+    every = [{"ssid": name, "signal": near.get(name, {}).get("signal"), "kind": near.get(name, {}).get("kind"), "saved": name in known, "on": known.get(name, False)} for name in {**near, **known}]
+    every.sort(key=lambda n: (not n["on"], n["signal"] is None, not n["saved"], -(n["signal"] or 0), n["ssid"]))
+    return {"networks": every[:40]}
+
+def name_from(q):
+    name = q.get("ssid")
+    if type(name) is not str or not 1 <= len(name.encode()) <= 32 or not name.isprintable(): raise Stop("That network name can't be used")
+    return name
+
+def write(name, password, kind, hidden):
+    """A NetworkManager file that only root can read. It is not used by itself until it has worked once."""
+    new = str(uuid.uuid4())
+    lines = ["[connection]", f"id=pi-library-{new[:8]}", f"uuid={new}", "type=wifi", "autoconnect=false", "", "[wifi]", "mode=infrastructure", "ssid=" + "".join(f"{b};" for b in name.encode())]
+    if hidden: lines.append("hidden=true")
+    if password: lines += ["", "[wifi-security]", "key-mgmt=" + ("sae" if kind == "wpa3" else "wpa-psk"), "psk=" + password.replace("\\", "\\\\").replace(" ", "\\s")]
+    lines += ["", "[ipv4]", "method=auto", "", "[ipv6]", "method=auto", ""]
+    path = f"{FOLDER}/pi-library-{new}.nmconnection"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: f.write("\n".join(lines))
+    return new, path
+
+def drop(new, path):
+    nmcli("connection", "delete", "uuid", new)
+    try: os.unlink(path)
+    except FileNotFoundError: pass
+
+def start(which): return nmcli("-w", "45", "connection", "up", "uuid", which, wait=60)
+
+def why(done):
+    said = done.stderr + done.stdout
+    if "ecrets were required" in said or "802.1X supplicant" in said: return "The password did not work"
+    if "could not be found" in said: return "That network is out of reach"
+    return "That network did not let this Pi in"
+
+def join(q):
+    name, password, hidden = name_from(q), q.get("password"), q.get("hidden") is True
+    if password is not None and (type(password) is not str or not re.fullmatch(r"[ -~]{8,63}|[0-9A-Fa-f]{64}", password)): raise Stop("A Wi-Fi password has 8 to 63 letters, numbers or signs")
+    ready()
+    known = saved()
+    before = next((one["id"] for one in known if one["on"]), None)
+    mine = [one["id"] for one in known if one["ssid"] == name]
+    new = path = None
+    try:
+        if mine and password is None: done = start(mine[0])
+        else:
+            kind = "wpa" if hidden else look("no").get(name, {}).get("kind", "wpa")
+            if kind == "other": raise Stop("That network needs more than a password, so it can't be added here")
+            if kind != "open" and password is None: raise Stop("That network needs a password")
+            new, path = write(name, None if kind == "open" else password, kind, hidden)
+            if nmcli("connection", "load", path).returncode: raise Stop("The network could not be saved")
+            done = start(new)
+        if done.returncode: raise Stop(why(done))
+        if new:
+            nmcli("connection", "modify", "uuid", new, "connection.autoconnect", "yes")
+            for old in mine: nmcli("connection", "delete", "uuid", old)
+    except (Stop, OSError) as error:
+        if new: drop(new, path)
+        back = ""
+        if before:
+            on = {one["id"] for one in saved() if one["on"]}
+            back = ". Still on the network from before" if before in on or not start(before).returncode else ". The network from before did not come back either"
+        raise Stop((str(error) if isinstance(error, Stop) else "The network could not be saved") + back)
+    return {"joined": name}
+
+def forget(q):
+    name = name_from(q)
+    ready()
+    mine = [one for one in saved() if one["ssid"] == name]
+    if any(one["on"] for one in mine): raise Stop("Connect to another network before you forget this one")
+    for one in mine:
+        if nmcli("connection", "delete", "uuid", one["id"]).returncode: raise Stop("That network could not be forgotten")
+    return {"forgot": name}
+
+def main():
+    try:
+        q = json.loads(sys.stdin.buffer.readline(2000))
+        act = {"list": lambda q: networks(), "join": join, "forget": forget}[q["do"]]
+    except (ValueError, KeyError, TypeError): answer = {"error": "That request was not understood"}
+    else:
+        try: answer = act(q)
+        except Stop as error: answer = {"error": str(error)}
+    print(json.dumps(answer), flush=True)
+
+if __name__ == "__main__": main()
+WIFI
+  cat > /etc/systemd/system/pilibrary-wifi.socket <<'UNIT'
+[Unit]
+Description=Wi-Fi networks, set from the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-wifi.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > /etc/systemd/system/pilibrary-wifi@.service <<'UNIT'
+[Unit]
+Description=Wi-Fi networks, set from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/pi-library/wifi-helper.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=-/etc/NetworkManager/system-connections
+RuntimeMaxSec=240
+UNIT
+  systemctl daemon-reload
+  systemctl enable pilibrary-wifi.socket
+  systemctl restart pilibrary-wifi.socket
+}
+remove_wifi() {
+  remove_socket wifi
+  rm -f /opt/pi-library/wifi-helper.py
+}
+
 [ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
 owner="${SUDO_USER:-root}"
 [ "$owner" != root ] || fail "run this from your normal account, not as root."
@@ -515,6 +695,7 @@ if [ "${1:-}" = --uninstall ]; then
   remove_service
   remove_brightness
   remove_gps
+  remove_wifi
   remove_updater
   rm -f "$opener" "$keys"
   as_owner rm -rf "$home/.config/pi-library"
@@ -538,6 +719,7 @@ echo "$owner" > "/etc/pi-library/$id.owner"  # updates from the screen need it
 install_updater
 install_brightness
 install_gps
+install_wifi
 install_service "Command center" no-pins pi-library <<'PYTHON'
 import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
 from urllib.parse import parse_qs
@@ -598,7 +780,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.16"  # goes up with every release of this project
+VERSION = "1.17"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1003,10 +1185,32 @@ def watch(pi):
         with lock: error = seen.get(pi["id"], {}).get("error") or ""
         time.sleep(60 if error.startswith(("The password", "Too many")) else 2)  # guessing again would only lock this Pi out
 
-def add_pi(q):
+def address_from(q):
     address = str(q.get("address") or "").strip().lower().removeprefix("http://").removeprefix("https://").rstrip("/")
     if not re.fullmatch(r"[a-z0-9.-]+(:\d{1,5})?", address): raise Bad("Give the Pi's address, such as garage.local or 192.168.1.20.")
-    if ":" not in address: address += ":8080"
+    return address if ":" in address else address + ":8080"
+
+def edit_pi(q):
+    """Changes a Pi's name, address or password. A new address has to be the same Pi, so its saved password can't go to another one."""
+    address, password = address_from(q), str(q.get("password") or "").strip()
+    with lock: pi = next((p for p in config["pis"] if p["id"] == q.get("id")), None)
+    if not pi: raise Bad("That Pi is no longer here.")
+    new = {**pi, "name": text(q.get("name"), pi["name"]), "address": address, "password": password or pi["password"]}
+    if any(p["address"] == address and p["id"] != pi["id"] for p in config["pis"]): raise Bad("Another Pi here already has that address.")
+    answer = None
+    if password or address != pi["address"]:
+        if not password and not pi.get("key"): raise Bad("Type its password too, because the address changed.")
+        answer = ask(new, "state")
+        use_machine_name(new, answer["system"])
+    new.pop("new_key", None)
+    with lock:
+        if pi not in config["pis"]: raise Bad("That Pi is no longer here.")
+        pi.update(new)
+        if answer: seen[pi["id"]] = {"state": answer, "error": None}
+        save(SAVE, config)
+
+def add_pi(q):
+    address = address_from(q)
     pi = {"name": text(q.get("name"), "Pi"), "address": address, "password": str(q.get("password") or "").strip()}
     answer = ask(pi, "state")
     use_machine_name(pi, answer["system"])
@@ -1474,6 +1678,62 @@ def weather_state():
     return {"zip": config["place"].get("zip"), "zip_name": config["place"].get("name"), "gps": gps, "place": place[1] if place else None, "reading": seen["reading"] if fresh else None,
             "at": time.strftime("%H:%M", time.localtime(seen["at"])) if fresh else None, "problem": seen["error"] if place else None}
 
+# The Wi-Fi of the Pi this screen is on. A small root helper does the work, because joining
+# a network can take a minute and needs rights this program does not have.
+WIFI_SOCKET = RUN + "/pi-library-wifi.sock"
+wifi = {"networks": None, "busy": None, "note": None, "failed": False}  # nothing here is saved, and no password is kept
+wifi_turn = threading.Lock()
+
+def ask_wifi(q):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(230); s.connect(WIFI_SOCKET); s.sendall(json.dumps(q).encode() + b"\n")
+            with s.makefile("rb") as f: answer = json.loads(f.readline(100000))
+    except (OSError, ValueError): raise Bad("The Wi-Fi helper did not answer. Install Command center again if this stays")
+    if not isinstance(answer, dict): raise Bad("The Wi-Fi helper did not answer")
+    if "error" in answer: raise Bad(str(answer["error"]))
+    return answer
+
+def wifi_job(q, name):
+    note, failed = None, False
+    try:
+        if q["do"] != "list":
+            ask_wifi(q)
+            note = {"join": "Connected to ", "forget": "Forgot "}[q["do"]] + name
+    except Bad as error: note, failed = str(error), True
+    try:
+        found = ask_wifi({"do": "list"})["networks"]
+        with lock: wifi["networks"] = found
+    except (Bad, KeyError) as error:
+        if not failed: note, failed = str(error), True
+    with lock: wifi.update(busy=None, note=note, failed=failed)
+    wifi_turn.release()
+
+def start_wifi(q, busy, name=""):
+    if not os.path.exists(WIFI_SOCKET): raise Bad("Wi-Fi can't be changed on this Pi.")
+    if not wifi_turn.acquire(blocking=False): raise Bad("The Wi-Fi is busy. Try again in a moment.")
+    with lock: wifi.update(busy=busy, note=None, failed=False)
+    threading.Thread(target=wifi_job, args=(q, name), daemon=True).start()
+
+def wifi_name(q):
+    name = q.get("ssid")
+    if type(name) is not str or not 1 <= len(name.encode()) <= 32 or not name.isprintable(): raise Bad("A network name has 1 to 32 characters.")
+    return name
+
+def scan_wifi(q):
+    if not wifi["busy"]: start_wifi({"do": "list"}, "Searching for networks")
+
+def join_wifi(q):
+    name, password = wifi_name(q), q.get("password")
+    if password is not None and (type(password) is not str or not re.fullmatch(r"[ -~]{8,63}|[0-9A-Fa-f]{64}", password)): raise Bad("A Wi-Fi password has 8 to 63 letters, numbers or signs.")
+    start_wifi({"do": "join", "ssid": name, "password": password, "hidden": q.get("hidden") is True}, "Connecting to " + name, name)
+
+def forget_wifi(q):
+    name = wifi_name(q)
+    start_wifi({"do": "forget", "ssid": name}, "Forgetting " + name, name)
+
+def wifi_state(): return dict(wifi) if os.path.exists(WIFI_SOCKET) else None
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -1498,7 +1758,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
@@ -1524,6 +1784,12 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.fit .grid.opts{grid-template-columns:1fr 1fr}@media(max-width:600px) and (orientation:portrait){.fit .grid.opts{grid-template-columns:1fr}}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:var(--act)}
 #dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#weather{text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}.days{grid-template-columns:repeat(5,1fr);margin-top:12px}.days .big{font-size:26px}.days .tile{min-height:104px;padding:12px}.sky::first-letter{text-transform:uppercase}.fit #weather{max-width:calc(100vw - 550px)}@media(max-width:760px){.fit.wx #date{display:none}.fit #weather{max-width:calc(100vw - 310px);margin-left:auto}}@media(max-width:600px){html:not(.fit) .days{grid-template-columns:1fr 1fr}}
 #pad{position:fixed;inset:0;z-index:8;background:#000b;display:grid;place-items:center}#pad>div{background:var(--tile);border-radius:14px;padding:min(16px,3vh);width:min(340px,94vw);display:grid;gap:min(10px,2vh)}#pad p{margin:0;font-size:min(16px,5vh)}#pad-code{font-size:min(34px,8vh);font-weight:800;letter-spacing:.2em;text-align:center;line-height:1}#keys-0-9{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#pad .btn{min-height:clamp(38px,11.8vh,54px);font-size:20px;padding:0}#pad .acts{flex-wrap:nowrap}#pad .acts .btn{flex:1}#pad-yes{background:var(--act)}#pad .btn:disabled{opacity:.4}
+.over{position:fixed;inset:0;z-index:8;background:#000b;display:grid;place-items:center}.go{background:var(--act)}
+#areas{display:flex;gap:6px;margin:12px 4px 4px;flex-wrap:wrap}.fit #areas{margin:8px 0 2px;flex-wrap:nowrap}#areas .btn{flex:1 1 0;min-height:var(--tap,44px);padding:4px 6px;font-size:min(17px,3.4vw);white-space:nowrap}#areas .btn[aria-selected=true]{background:var(--act)}
+#list .row{background:var(--tile);border-radius:14px;padding:10px 14px;max-width:none;margin:10px 0}#list b{font-size:21px;margin-right:10px}
+#sheet form{background:var(--tile);border-radius:14px;padding:min(18px,3vh) 18px;margin:0;width:min(640px,96vw);max-height:100%;overflow:auto;gap:min(12px,2vh) 14px;grid-template-columns:1fr 1fr}#sheet h2,#sheet p,#sheet .acts{grid-column:1/-1;margin:0}#sheet p:empty{display:none}#sheet input{min-height:clamp(38px,10vh,48px);padding:4px 12px}#sheet .acts{flex-wrap:nowrap}#sheet .acts .btn{flex:1 1 auto;white-space:nowrap;font-size:min(18px,3.4vw,5.4vh);min-height:clamp(38px,10vh,48px);padding:4px 8px}@media(max-width:460px){#sheet form{grid-template-columns:1fr}}
+#board{background:var(--bg);place-items:end center}#board>div{width:100%;height:100%;padding:min(12px,1.6vh) 8px;display:flex;flex-direction:column;gap:min(8px,1.4vh)}#board-title{margin:0 4px;font-size:min(17px,4.6vh);line-height:1.2}#board-top{display:flex;gap:8px}#board-top .btn{min-height:clamp(38px,11vh,52px);padding:4px 12px}#board-text{flex:1;background:var(--tile);border-radius:10px;padding:0 12px;display:flex;align-items:center;justify-content:flex-end;overflow:hidden;white-space:pre;font-size:22px;font-weight:700}#board-text::after{content:"";width:2px;height:1.2em;background:var(--ink);margin-left:2px;flex:none}
+#board-keys{flex:1;display:grid;grid-auto-rows:minmax(0,1fr);gap:min(6px,1.2vh);max-height:420px}#board-keys>div{display:flex;gap:min(6px,.8vw);justify-content:center}#board-keys .btn{flex:1 1 0;max-width:10%;min-height:0;padding:0;font-size:22px}#board-keys .wide{max-width:none;flex-grow:1.6;font-size:17px}#board-keys .space{max-width:none;flex-grow:5}
 #asleep{position:fixed;inset:0;z-index:10}
 @media(max-width:600px){html:not(.fit) .row{flex-wrap:wrap}}.moves{flex:none;flex-wrap:nowrap;gap:8px}.move{min-width:48px;font-size:22px}.move:disabled{opacity:.3;cursor:default}
 .part{font-size:22px;margin:12px 4px 4px}
@@ -1537,8 +1803,10 @@ form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
 <div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
-<div id="view-settings" class="view" role="region" aria-label="Settings" hidden><section><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></section><section id="manage"><h2 class="part">Edit Pis</h2><div id="list"></div><form id="f"><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" required></label><label>Control panel password<input name="password" id="password" autocapitalize="off" autocorrect="off" required></label><button class="btn">Add This Pi</button></form></section></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="asleep" hidden></div><script>
+<div id="areas" role="tablist" aria-label="Settings" hidden></div>
+<div id="view-settings" class="view" role="region" aria-label="Settings" hidden><div class="area" id="area-pis"><div id="list"></div><div class="acts" style="margin:14px 4px"><button class="btn" id="add">Add A Pi</button></div></div><div class="area" id="area-wifi" hidden></div><div class="area" id="area-display" hidden><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></div><div class="area" id="area-tabs" hidden></div><div class="area" id="area-weather" hidden></div></div>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="sheet" class="over" role="dialog" aria-labelledby="sheet-title" hidden><form id="f"><h2 id="sheet-title"></h2><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" autocomplete="off" required></label><label>Control panel password<input name="password" id="password" type="password" autocomplete="off"></label><p id="sheet-say" class="stat" role="status"></p><div class="acts"><button type="button" class="btn" id="sheet-remove">Remove</button><button type="button" class="btn" id="sheet-no">Cancel</button><button class="btn go" id="sheet-yes">Save</button></div></form></div>
+<div id="board" class="over" role="dialog" aria-labelledby="board-title" hidden><div><p id="board-title"></p><div id="board-top"><button class="btn" id="board-no">Cancel</button><output id="board-text"></output><button class="btn" id="board-see">Show</button><button class="btn go" id="board-yes">Done</button></div><div id="board-keys"></div></div></div><div id="asleep" hidden></div><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);Object.assign(e,props);e.append(...kids);return e};
@@ -1588,13 +1856,43 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
  const gps=show("gps","GPS receiver");if(gpsWords())gps.firstChild.append(el("br"),el("span",{className:"stat",textContent:gpsWords()}));
  const colors=pick("theme","Colors",S.settings.theme,...THEMES);colors.classList.add("wide");
  for(const e of[...$("opts").children])if(e!=$("dim"))e.remove();  // the slider may be under a finger, so it stays
- $("opts").append(...(kiosk?[pick("idle","Dim after (min)",S.settings.idle,[0,"Off"],[5,"5"],[15,"15"],[30,"30"])]:[]),show("power","EcoFlow Power Monitoring tab"),show("network","Network Monitoring tab"),show("starlink","Starlink Monitoring tab"),
-  pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),
-  opt("Weather"+(S.weather.zip_name?" in "+S.weather.zip_name:""),el("button",{className:"btn",textContent:S.weather.zip||"Add ZIP Code",onclick:openPad})),gps,
-  ...(SKIES[S.settings.theme]?[show("motion","Moving background")]:[]),colors)}
+ $("opts").append(...(kiosk?[pick("idle","Dim after (min)",S.settings.idle,[0,"Off"],[5,"5"],[15,"15"],[30,"30"])]:[]),pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),
+  ...(SKIES[S.settings.theme]?[show("motion","Moving background")]:[]),colors);
+ const fill=(id,...k)=>$(id).replaceChildren(el("div",{className:"grid opts"},...k));
+ fill("area-tabs",show("power","EcoFlow Power Monitoring"),show("network","Network Monitoring"),show("starlink","Starlink Monitoring"));
+ fill("area-weather",opt("Weather"+(S.weather.zip_name?" in "+S.weather.zip_name:""),el("button",{className:"btn",textContent:S.weather.zip||"Add ZIP Code",onclick:openPad})),gps);
+ if(kiosk)$("area-wifi").replaceChildren(...wireless(opt))}
+// Wi-Fi of the Pi this screen is on, and only from this screen.
+const here=()=>S.system.host||"This Pi";
+function wireless(opt){const w=S.wifi,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t});if(!w)return[el("div",{className:"pi"},note("Wi-Fi can't be changed on this Pi"))];
+ const on=w.networks?.find(n=>n.on),head=el("div",{className:"pi"},el("h2",{textContent:on?on.ssid:"Wi-Fi"}),note(w.busy?w.busy+"...":w.note||(on?here()+" is connected":w.networks?"Not connected":"Not searched yet"),w.failed&&!w.busy));if(w.busy&&/^(Conn|Forg)/.test(w.busy))return[head,el("p",{style:"margin:8px 4px",textContent:"This can take up to a minute. If it doesn't work, "+here()+" goes back to the network it was on."})];
+ const type=(n,hidden)=>openBoard({title:"Password for "+n.ssid+". Your other Pis only show up here while they are on the same network.",secret:true,yes:"Connect",ok:v=>v.length>7,done:v=>call("wifi-join",{ssid:n.ssid,password:v,...(hidden?{hidden}:{})})}),
+  button=(t,label,f)=>{const b=el("button",{className:"btn",textContent:t,onclick:f});b.setAttribute("aria-label",label);return b},
+  row=n=>{const bits=[n.on?"Connected":n.saved?"Saved":"",n.signal==null?"Out of reach":n.signal>=60?"Strong":n.signal>=40?"Fair":"Weak",n.kind=="open"?"No password":n.kind=="other"?"Can't be added here":""].filter(Boolean),b=[];
+   if(n.saved&&!n.on)b.push(sureButton(n.ssid,"wifi-forget","Forget","Tap Again To Forget",0,{ssid:n.ssid}));
+   if(!n.on&&n.signal!=null){if(n.saved||n.kind=="open")b.push(sureButton(n.ssid,"wifi-join","Connect","Tap Again To Connect",0,{ssid:n.ssid}));else if(n.kind!="other")b.push(button("Connect","Connect to "+n.ssid,()=>type(n)))}
+   const o=opt(n.ssid,...b);o.firstChild.append(el("br"),note(bits.join(", ")));return o};
+ return[head,el("div",{className:"grid opts"},...(w.networks||[]).map(row)),...(w.networks?[el("div",{className:"acts",style:"margin:12px 4px"},el("button",{className:"btn",textContent:"Search Again",disabled:!!w.busy,onclick:()=>call("wifi-scan",{})}),el("button",{className:"btn",textContent:"Hidden Network",disabled:!!w.busy,onclick:()=>openBoard({title:"Name of the hidden network, exactly as it is spelled",yes:"Next",ok:v=>v.trim(),done:v=>{setTimeout(()=>type({ssid:v},true));return true}})}))]:[])]}
+// A keyboard, because the touch screen may have none. A real one works too.
+const KEYS={abc:["1234567890","qwertyuiop","asdfghjkl","^zxcvbnm<","# .-_"],"#":["1234567890","@#$%&*()+=","!?\"':;/,.-_","^[]{}\\|~`<","# <>^"]};
+let board=null;
+function openBoard(b){board={text:"",page:"abc",caps:false,see:!b.secret,yes:"Done",...b};$("board").hidden=false;$("board-title").textContent=b.title;$("board-title").className="";typed();keys()}
+function typed(){const t=board.text;$("board-text").textContent=board.see?t:"\u2022".repeat(Math.max(0,t.length-1))+t.slice(-1);$("board-see").hidden=!board.secret;$("board-see").textContent=board.see?"Hide":"Show";$("board-yes").textContent=board.yes;$("board-yes").disabled=!board.ok(t)}
+function press(k){if(board.text.length<64||k=="")board.text=k==""?board.text.slice(0,-1):board.text+k;if(board.caps&&k){board.caps=false;keys()}typed()}
+function keys(){const signs=board.page=="#",rows=KEYS[board.page],key=(t,label,cls,f)=>{const b=el("button",{className:"btn "+cls,textContent:t,onclick:f});if(label)b.setAttribute("aria-label",label);return b},put=c=>key(board.caps?c.toUpperCase():c,"","",()=>press(board.caps?c.toUpperCase():c));
+ $("board-keys").replaceChildren(...rows.map((row,r)=>el("div",{},...[...row].flatMap((c,i)=>{const last=i==row.length-1;
+  if(r==3&&i==0)return signs?[]:[key("\u21e7","Shift","wide"+(board.caps?" go":""),()=>{board.caps=!board.caps;keys()})];
+  if(r==3&&last)return[key("\u232b","Delete","wide",()=>press(""))];
+  if(r==4&&i==0)return[key(signs?"abc":"#+=",signs?"Letters":"Signs","wide",()=>{board.page=signs?"abc":"#";board.caps=false;keys()})];
+  if(r==4&&c==" ")return[key("Space","","space",()=>press(" "))];
+  return[put(c)]}))))}
+const shut=()=>{board=null;$("board").hidden=true;$("board-text").textContent=""};
+$("board-no").onclick=shut;$("board-see").onclick=()=>{board.see=!board.see;typed()};
+$("board-yes").onclick=async()=>{const b=board;$("board-yes").disabled=true;if(await b.done(b.text)){if(board===b)shut()}else if(board===b){$("board-title").textContent=$("msg").textContent;$("board-title").className="hot";$("msg").textContent="";typed()}};
+addEventListener("keydown",e=>{if(!board||e.ctrlKey||e.altKey||e.metaKey)return;if(e.key=="Enter"){if(!$("board-yes").disabled)$("board-yes").onclick()}else if(e.key=="Escape")shut();else if(e.key=="Backspace")press("");else if(e.key.length==1)press(e.key);else return;e.preventDefault()});
 let armed={key:null,until:0};
-function sureButton(id,path,label,again,on=id){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(on?S.pis.find(p=>p.id==on).name:"this screen"));
- b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,{pi:id})}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
+function sureButton(id,path,label,again,on=id,body={pi:id}){const key=path+id,sure=armed.key===key&&Date.now()<armed.until,b=el("button",{className:"btn small"+(sure?" sure":""),textContent:sure?again:label});b.setAttribute("aria-label",b.textContent+", "+(body.ssid||(on?S.pis.find(p=>p.id==on).name:"this screen")));
+ b.onclick=()=>{shown="";if(sure){armed.key=null;call(path,body)}else{armed={key,until:Date.now()+5000};draw();setTimeout(()=>{shown="";draw()},5100)}};return b}
 function updater(id,s){const p0=S.pis.find(p=>p.id==id),up=s.update,own=!id||S.system.id&&s.id==S.system.id,apps=[[id,s.app]],out=[];if(id&&own)apps.push([0,S.system.app]);
  const note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:hours(t)}));
  if(up?.text)note(up.text,up.state=="failed");if(up?.restart)note("Reboot to finish",true);for(const[,a]of apps)if(a?.text)note(a.text,a.state=="failed");
@@ -1662,8 +1960,8 @@ function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)
 // The Pi's own screen never scrolls. Everything shrinks a little until it fits, but buttons keep their size.
 // If that is not enough, the rest goes on another page. Phones and tablets scroll as usual.
 const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted={};document.documentElement.classList.toggle("fit",kiosk);
-function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,section,#pis,#power,#network,#starlink,#forecast,#list")?blocks(e):[e])}
-function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])"),f=fitted[v.id]??={z:1,page:0,since:0};
+function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.area,section,#pis,#power,#network,#starlink,#forecast,#list")?blocks(e):[e])}
+function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])"),f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
  // Growing back waits a while, so the text does not keep changing size.
@@ -1683,22 +1981,37 @@ function fit(){if(!kiosk)return;const main=document.querySelector("main"),v=docu
  $("back").onclick=()=>{f.page--;fit()};$("next").onclick=()=>{f.page++;fit()}}
 addEventListener("resize",()=>{for(const k in fitted)fitted[k].since=0;fit()});document.fonts?.ready.then(fit);
 const first=()=>{for(const k in fitted)fitted[k].page=0};
+let area="pis",searched=0;
+const AREAS=[["pis","Pis"],...(kiosk?[["wifi","Wi-Fi"]]:[]),["display","Display"],["tabs","Tabs"],["weather","Weather"]];
+function openArea(a){area=a;for(const[k]of AREAS){$("area-"+k).hidden=k!=a;$("go-"+k).setAttribute("aria-selected",k==a)}first();if(a=="wifi"&&S?.wifi&&!S.wifi.busy&&Date.now()-searched>20000){searched=Date.now();call("wifi-scan",{})}else fit()}
+$("areas").append(...AREAS.map(([k,t])=>{const b=el("button",{className:"btn",id:"go-"+k,textContent:t,onclick:()=>openArea(k)});b.setAttribute("role","tab");b.setAttribute("aria-controls","area-"+k);b.setAttribute("aria-selected",k==area);return b}));
 const VIEWS=["pis","power","network","starlink","weather","settings"];
 let tab="pis";
-function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&!$("tab-"+v)?.hidden)||"pis",extra=!$("tab-"+on);if(!extra)tab=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}$("settings").textContent=extra?"Done":"Settings";fit()}
+function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&!$("tab-"+v)?.hidden)||"pis",extra=!$("tab-"+on);if(!extra)tab=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}$("settings").textContent=extra?"Done":"Settings";$("areas").hidden=on!="settings";fit()}
 const go=v=>{location.hash=v;first();view()};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
 $("settings").onclick=()=>go($("settings").textContent=="Done"?tab:"settings");$("weather").onclick=()=>go($("view-weather").hidden?"weather":tab);
 onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();paint();sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("time").textContent=hours(S.time);$("date").textContent=S.date;dimmer();paint();sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.system.network]);if(key==shown)return;shown=key;const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
- if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one. It is easiest from your phone."}));
+ if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
  if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("forecast").replaceChildren(...forecast(u));
  const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];
  $("tabs").classList.toggle("four",!Object.values(hide).some(Boolean));options(u);if(change.length)view();
- $("list").replaceChildren(...S.pis.map((p,i)=>{let armed=false;const move=(by,sign,words)=>{const m=el("button",{className:"btn move",textContent:sign,disabled:!S.pis[i+by],onclick:()=>call("move-pi",{id:p.id,by})});m.setAttribute("aria-label","Move "+p.name+" "+words);return m};const b=el("button",{className:"btn",textContent:"Remove",onclick(){if(armed)return call("remove-pi",{id:p.id});armed=true;b.textContent="Tap Again To Remove"}});return el("div",{className:"row"},el("span",{},p.name+" ("+p.address+")",el("br"),el("span",{className:"stat",textContent:p.state?limits(p.state.system,unit(p.state.unit)):p.error})),el("div",{className:"acts moves"},...(S.pis.length>1?[move(-1,"\u2191","up"),move(1,"\u2193","down")]:[]),b))}))}
-$("f").onsubmit=async e=>{e.preventDefault();if(await call("add-pi",Object.fromEntries(new FormData($("f")))))$("f").reset()};
+ $("list").replaceChildren(...S.pis.map((p,i)=>{const move=(by,sign,words)=>{const m=el("button",{className:"btn move",textContent:sign,disabled:!S.pis[i+by],onclick:()=>call("move-pi",{id:p.id,by})});m.setAttribute("aria-label","Move "+p.name+" "+words);return m},off=!p.state&&/^Not answering/.test(p.error||""),edit=el("button",{className:"btn",textContent:"Edit",onclick:()=>openSheet(p)});edit.setAttribute("aria-label","Edit "+p.name);
+  return el("div",{className:"row"},el("span",{},el("b",{textContent:p.name}),el("span",{className:"lv lv"+(p.state?0:off?3:1),textContent:p.state?"Online":off?"Offline":"Check"}),el("br"),el("span",{className:"stat",textContent:[p.state?.system.model&&shortModel(p.state.system.model),p.address.replace(/:8080$/,"")].filter(Boolean).join(", ")})),el("div",{className:"acts moves"},...(S.pis.length>1?[move(-1,"\u2191","up"),move(1,"\u2193","down")]:[]),edit))}));
+ if(!S.pis.length)$("list").append(el("p",{style:"margin:14px 4px",textContent:"No Pis yet. Install Control panel on a Pi, then add it here with the address and password it shows."}))}
+// One sheet both adds and edits a Pi. On the Pi's own screen, its fields open the keyboard above.
+let editing=null,sureRemove=false;
+function openSheet(p){editing=p||null;sureRemove=false;$("f").reset();$("sheet-title").textContent=p?"Edit "+p.name:"Add A Pi";$("name").value=p?.name||"";$("address").value=p?p.address.replace(/:8080$/,""):"";$("password").placeholder=p?"Leave empty to keep it":"";$("password").required=!p;$("sheet-remove").hidden=!p;$("sheet-remove").textContent="Remove";$("sheet-remove").classList.remove("sure");$("sheet-yes").textContent=p?"Save":"Add";$("sheet-yes").disabled=false;
+ tell(p?(p.state?limits(p.state.system,unit(p.state.unit)):p.error):"Control panel shows the address and password when you install it.");$("sheet").hidden=false}
+const tell=(t,hot)=>{$("sheet-say").textContent=t;$("sheet-say").className=hot?"hot":"stat"},failed=()=>{tell($("msg").textContent,true);$("msg").textContent=""};
+$("add").onclick=()=>openSheet();$("sheet-no").onclick=()=>{$("sheet").hidden=true;$("f").reset()};
+$("sheet-remove").onclick=async()=>{if(!sureRemove){sureRemove=true;$("sheet-remove").textContent="Tap Again To Remove";$("sheet-remove").classList.add("sure");return}if(await call("remove-pi",{id:editing.id}))$("sheet-no").onclick();else failed()};
+$("f").noValidate=kiosk;
+$("f").onsubmit=async e=>{e.preventDefault();const q=Object.fromEntries(new FormData($("f")));if(!q.name.trim()||!q.address.trim()||!editing&&!q.password)return tell("Fill in every field first.",true);tell("Looking for it");$("sheet-yes").disabled=true;const ok=await call(editing?"edit-pi":"add-pi",{...q,...(editing?{id:editing.id}:{})});$("sheet-yes").disabled=false;if(ok)$("sheet-no").onclick();else failed()};
+if(kiosk)for(const[id,title]of[["name","Name"],["address","Address, such as garage.local or 192.168.1.20"],["password","Control panel password"]]){const e=$(id);e.readOnly=true;e.onclick=()=>openBoard({title,text:e.value,secret:id=="password",ok:()=>true,done:v=>{e.value=v.trim();return true}});e.onkeydown=k=>{if(k.key=="Enter"){k.preventDefault();e.onclick()}}}
 // Dims after a while without a touch. The touch that wakes the screen presses nothing else.
 let touched=Date.now();for(const e of["pointerdown","pointermove","keydown"])addEventListener(e,()=>{touched=Date.now()},{capture:true,passive:true});
 const wake=()=>{touched=Date.now();if(S.screen.asleep)call("sleep",{on:false})};$("asleep").onclick=wake;$("asleep").onpointerup=()=>setTimeout(wake,80);addEventListener("keydown",()=>{if(S?.screen?.asleep)wake()});
@@ -1713,7 +2026,7 @@ def main():
     load(INTERNET_SAVE, internet)
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON

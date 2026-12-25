@@ -9,7 +9,7 @@ Then type `pi-library` any time to open the menu. To remove a project, use the m
 ## Pins and sensors
 
 - **Control panel** (`control-panel.sh`): A web page for your phone with switches, fan speeds, live sensor readings and automatic rules, such as: when the garage goes above 85°F, turn the fan on.
-- **Command center** (`command-center.sh`): A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. Settings has the brightness, color themes and more, and it can show the weather. Other tabs show an EcoFlow Delta 3 Max Plus, your internet and network connections, and a Starlink dish.
+- **Command center** (`command-center.sh`): A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. Settings has Wi-Fi networks, the brightness, color themes and more, and it can show the weather. Other tabs show an EcoFlow Delta 3 Max Plus, your internet and network connections, and a Starlink dish.
 - **Cooling fan** (`cooling-fan.sh`): Speeds a fan up and down with the Pi's own temperature, or just switches it on and off.
 - **Temperature alert** (`temperature-alert.sh`): Sends your phone an alert when a room, freezer or fish tank gets too hot or too cold.
 - **Door alert** (`door-alert.sh`): Sends your phone an alert when a door or window opens, and again if it is left open.
