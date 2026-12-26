@@ -782,7 +782,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.26"  # goes up with every release of this project
+VERSION = "1.27"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2397,11 +2397,37 @@ def logout_arlo(q):
         try: opener.open(urllib.request.Request(ARLO_API + "/hmsweb/logout", b"{}", headers, method="PUT"), timeout=10).close()
         except (OSError, http.client.HTTPException): pass
 
+def arlo_order():
+    """Every camera in the order chosen in Settings. A new one goes last."""
+    order = config.get("cameras", {}).get("order", [])
+    return sorted(arlo_seen["cameras"], key=lambda c: order.index(c["id"]) if c["id"] in order else len(order))
+
+arlo_hidden = lambda c: c["id"] in config.get("cameras", {}).get("hidden", [])
+
+def move_camera(q):
+    """Moves a camera one place earlier (-1) or later (1)."""
+    by = q.get("by")
+    if type(by) is not int or by not in (-1, 1): raise Bad("A camera moves one place at a time.")
+    with lock:
+        order = [c["id"] for c in arlo_order()]
+        if q.get("id") not in order: raise Bad("That camera is no longer here.")
+        at = order.index(q["id"])
+        if not 0 <= at + by < len(order): return  # already first or last
+        order[at], order[at + by] = order[at + by], order[at]
+        config.setdefault("cameras", {})["order"] = order; save(SAVE, config)
+
+def show_camera(q):
+    """Shows or hides one camera here. Nothing changes at Arlo."""
+    if type(q.get("on")) is not bool: raise Bad("That is not one of the choices.")
+    with lock:
+        if not any(c["id"] == q.get("id") for c in arlo_seen["cameras"]): raise Bad("That camera is no longer here.")
+        kept = config.setdefault("cameras", {}); kept["hidden"] = [i for i in kept.get("hidden", []) if i != q["id"]] + ([] if q["on"] else [q["id"]]); save(SAVE, config)
+
 def take_picture(q):
     """Asks one camera for a new picture. It wakes the camera, so this only happens on a tap."""
     with lock:
         camera = next((c for c in arlo_seen["cameras"] if c["id"] == q.get("id")), None)
-        if not camera or not arlo_on(): raise Bad("That camera is no longer here.")
+        if not camera or not arlo_on() or arlo_hidden(camera): raise Bad("That camera is no longer here.")
         if not arlo_seen["live"]: raise Bad("Not connected to Arlo yet. Try again in a moment.")
         info = arlo_info.setdefault(camera["device"], {})
         if time.monotonic() - info.get("asked", -1e9) < ARLO_SLOW: return
@@ -2415,7 +2441,7 @@ def camera_picture(name):
     """The newest picture of a camera, for the page."""
     with lock:
         camera = next((c for c in arlo_seen["cameras"] if c["id"] == name), None)
-        return arlo_pictures.get(camera["device"], {}).get("data") if camera and arlo_on() else None
+        return arlo_pictures.get(camera["device"], {}).get("data") if camera and arlo_on() and not arlo_hidden(camera) else None
 
 def arlo_state():
     """None while the tab is switched off."""
@@ -2429,7 +2455,7 @@ def arlo_state():
                 "at": at and ("" if at[:3] == time.localtime()[:3] else time.strftime("%B ", at) + str(at.tm_mday) + ", ") + time.strftime("%H:%M", at)}
     with lock:
         if arlo_login and not arlo_seen["busy"] and time.monotonic() - arlo_login["sent"] > ARLO_LATE: arlo_login.clear(); arlo_seen["note"] = ARLO_WORDS["late"]
-        return {"signed": bool(arlo) and not arlo_seen["busy"], "code": arlo_login.get("kind") if not arlo_seen["busy"] else None, "asks": arlo_seen["asks"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_seen["cameras"]]}
+        return {"signed": bool(arlo) and not arlo_seen["busy"], "code": arlo_login.get("kind") if not arlo_seen["busy"] else None, "asks": arlo_seen["asks"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_order() if not arlo_hidden(c)], "all": [{"id": c["id"], "name": c["name"], "on": not arlo_hidden(c)} for c in arlo_order()]}
 
 class Pictures(Handler):
     """The page's usual server, with the camera pictures behind the same sign-in."""
@@ -2526,8 +2552,9 @@ button.card{container-type:size;min-height:0;padding:0;overflow:hidden;position:
 .card .lines{display:flex;flex-direction:column;justify-content:flex-end;gap:min(3px,1cqh);flex:1;min-height:0}.card .lines>span{font-size:clamp(13px,min(10.5cqh,7.2cqw),25px);line-height:1.25;flex:none}.card .pair{display:flex;justify-content:space-between;gap:10px}.card .pair>:first-child{flex:none;max-width:55%}
 .card .bar{height:min(10px,6cqh);border-radius:5px;background:var(--off);flex:none}.card .bar>i{display:block;height:100%;border-radius:5px;background:var(--good)}.card .bar.lv1>i{background:#ffd166}.card .bar.lv3>i{background:#ff7b7b}
 @container (max-height:125px){.card .lines>.less{display:none}}
-.film{display:block;width:100%;height:100%;object-fit:cover;background:#0006}.look{display:block;position:relative;padding:0;border:0;border-radius:10px;overflow:hidden;background:none;color:inherit;font:inherit;cursor:pointer;aspect-ratio:16/9;width:100%}.look>.stat{position:absolute;inset:0;display:grid;place-items:center}
-.cams{grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr))}.fit .grid.cams{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))!important}.cams.one,.fit .grid.cams.one{grid-template-columns:minmax(0,min(100%,960px))!important}.fit .cams.one .look{aspect-ratio:auto;height:max(170px,calc(100vh - 245px))}.fit .cams.one .film{object-fit:contain}.cam{padding:10px;justify-content:start}.under{display:flex;justify-content:space-between;align-items:center;gap:10px}.under>div{display:flex;flex-wrap:wrap;gap:0 12px}.under b{flex-basis:100%}.under .btn{flex:none;font-size:16px;padding:8px 12px}.under .btn:disabled{opacity:.5}
+.film{display:block;width:100%;height:100%;object-fit:cover;background:#0006}.cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:8px;margin-top:8px;justify-content:center}.fit .cams{margin-top:8px}
+.shot{position:relative;display:block;padding:0;border:0;border-radius:12px;overflow:hidden;aspect-ratio:16/9;background:var(--tile);color:#fff;font:inherit;text-align:left;cursor:pointer}.shot>.under{position:absolute;inset:auto 0 0;padding:26px 10px 8px;background:linear-gradient(transparent,#000c);display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline;line-height:1.25;font-size:clamp(13px,calc(var(--shot,320px)*.05),18px)}.shot b{font-size:1.1em}.shot .stat,#full .stat{color:#fffd;font-size:inherit}.shot .hot,#full .hot{font-size:inherit}
+#full{position:fixed;inset:0;z-index:7;background:#000;color:#fff}#full-film{position:absolute;inset:0;cursor:pointer}#full-film .film{object-fit:contain;background:none}#full-bar{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:8px;padding:34px max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));background:linear-gradient(transparent,#000d);font-size:17px}#full-bar>span{flex:1;min-width:0;display:grid;line-height:1.3}#full-bar b{font-size:20px}#full-bar .btn{flex:none}#full-bar .btn:disabled{opacity:.5}
 .card>.films{padding:0;display:grid;grid-template-columns:1fr;gap:2px}.card>.films.f2,.card>.films.f4{grid-template-columns:1fr 1fr}.card>.films.f3{grid-template-columns:1fr 1fr}.films.f3>:first-child{grid-row:span 2}.films .film{min-height:0}.card>.over-film{background:linear-gradient(#000a,transparent 38%,transparent 62%,#000b)}.over-film .name,.over-film .stat{color:#fff}
 #grow{position:fixed;z-index:3;background:var(--tile);border-radius:14px;transform-origin:0 0;pointer-events:none;will-change:transform,opacity}
 </style><script>
@@ -2544,7 +2571,7 @@ let opened="red";try{opened=localStorage.theme||"red"}catch{}wear(opened);
 <div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
 <nav id="crumb" aria-label="Settings" hidden><button class="btn" id="up"></button><h2 id="topic"></h2></nav>
 <div id="view-settings" class="view" role="region" aria-label="Settings" hidden><div class="area" id="area-menu"></div><div class="area" id="area-pis" hidden><div id="list"></div><div class="acts" style="margin:14px 4px"><button class="btn" id="add">Add A Pi</button><button class="btn" id="name-pis">Rename Tab</button></div></div><div class="area" id="area-wifi" hidden></div><div class="area" id="area-screen" hidden><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></div><div class="area" id="area-page" hidden></div></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="grow" hidden></div><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="sheet" class="over" role="dialog" aria-labelledby="sheet-title" hidden><form id="f"><h2 id="sheet-title"></h2><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" autocomplete="off" required></label><label>Control panel password<input name="password" id="password" type="password" autocomplete="off"></label><p id="sheet-say" class="stat" role="status"></p><div class="acts"><button type="button" class="btn" id="sheet-remove">Remove</button><button type="button" class="btn" id="sheet-no">Cancel</button><button class="btn go" id="sheet-yes">Save</button></div></form></div>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="grow" hidden></div><div id="full" role="dialog" hidden></div><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="sheet" class="over" role="dialog" aria-labelledby="sheet-title" hidden><form id="f"><h2 id="sheet-title"></h2><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" autocomplete="off" required></label><label>Control panel password<input name="password" id="password" type="password" autocomplete="off"></label><p id="sheet-say" class="stat" role="status"></p><div class="acts"><button type="button" class="btn" id="sheet-remove">Remove</button><button type="button" class="btn" id="sheet-no">Cancel</button><button class="btn go" id="sheet-yes">Save</button></div></form></div>
 <div id="board" class="over" role="dialog" aria-labelledby="board-title" hidden><div><p id="board-title"></p><div id="board-top"><button class="btn" id="board-no">Cancel</button><output id="board-text"></output><button class="btn" id="board-see">Show</button><button class="btn go" id="board-yes">Done</button></div><div id="board-keys"></div></div></div><div id="asleep" hidden></div><script>
 "use strict";
 const $=i=>document.getElementById(i);let S,busy=false,shown="",offline=false;
@@ -2626,6 +2653,7 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
   ...(t=="network"&&kiosk?[el("div",{className:"menu"},item("wifi","Wi-Fi",S.wifi?.networks?.find(n=>n.on)?.ssid||"","to-wifi"))]:[]),
   ...(t=="power"?[S.ecoflow?el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"remove-ecoflow","Remove EcoFlow Keys","Tap Again To Remove")):line("No EcoFlow keys yet. Its page says how to add them.")]:[]),
   ...(t=="thermostat"&&kiosk&&S.thermostat?.signed?[el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"thermostat-logout","Sign Out Of Ecobee","Tap Again To Sign Out"))]:[]),
+  ...(t=="cameras"&&S.arlo?.all?.length?[line("The cameras to show here, in this order. Hiding one changes nothing at Arlo."),...grid(...S.arlo.all.map((c,i,all)=>{const move=(by,sign,way)=>named(el("button",{className:"btn move",textContent:sign,disabled:!all[i+by],onclick:()=>call("move-camera",{id:c.id,by})}),"Move "+c.name+" "+way),b=named(el("button",{className:"btn",textContent:c.on?"On":"Off",onclick:()=>call("show-camera",{id:c.id,on:!c.on})}),"Show "+c.name);b.setAttribute("role","switch");b.setAttribute("aria-checked",c.on);const row=opt(c.name,move(-1,"\u2191","up"),move(1,"\u2193","down"),b);row.classList.add("wide");return row}))]:[]),
   ...(t=="cameras"&&kiosk&&S.arlo?.signed?[el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"arlo-logout","Sign Out Of Arlo","Tap Again To Sign Out"))]:[])];
  const own=PAGES.includes(area)?page(area):PAGE[area]?.();if(own)$("area-page").replaceChildren(...own);
 }
@@ -2743,7 +2771,7 @@ function film(c,where){const f=films[c.id]??={key:null,spots:{},image:null},v=f.
  if(!c.picture){f.key=f.image=null;for(const x of Object.values(f.spots)){x.width=x.width;delete x.dataset.drawn}}else if(c.picture!=f.key){const key=f.key=c.picture;(async()=>{try{const r=await fetch("/camera/"+c.id);if(!r.ok)throw 0;const image=await createImageBitmap(await r.blob(),{resizeWidth:960,resizeQuality:"medium"});if(f.key!=key)return;f.image?.close();f.image=image;for(const x of Object.values(f.spots))show(x,image)}catch{if(f.key==key)setTimeout(()=>{if(f.key==key)f.key=null;shown=""},5000)}})()}
  function show(x,i){x.width=i.width;x.height=i.height;x.getContext("2d").drawImage(i,0,0);x.dataset.drawn=1}
  if(f.image&&!v.dataset.drawn)show(v,f.image);return v}
-function cameras(){const a=S.arlo;if(!a){zoomed=null;return[]}const note=(x,hot)=>el("span",{className:hot?"hot":"stat",textContent:x}),line=x=>el("p",{style:"margin:8px 4px;max-width:700px",textContent:x}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Arlo"}),...k),said=a.busy?[note(a.busy+"...")]:a.note?[note(a.note,true)]:[];
+function cameras(){const a=S.arlo;if(!a)return[];const note=(x,hot)=>el("span",{className:hot?"hot":"stat",textContent:x}),line=x=>el("p",{style:"margin:8px 4px;max-width:700px",textContent:x}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Arlo"}),...k),said=a.busy?[note(a.busy+"...")]:a.note?[note(a.note,true)]:[];
  const ssh=()=>el("p",{style:"margin:8px 4px"},el("code",{style:"font-size:24px;font-weight:700",textContent:"pi-arlo"})),acts=(...k)=>el("div",{className:"acts",style:"margin:14px 4px"},...k),btn=(x,f)=>el("button",{className:"btn",textContent:x,onclick:f});
  if(a.code&&kiosk){const app=a.code=="app",where=a.code=="text"?"text message":"email";
   return[head(...said),line(app?"Arlo asked for your approval in its app. Approve it there, then tap Continue.":a.code=="text"?"Arlo sent a text message with a code.":"Arlo sent an email with a code, to the address of this Arlo account."),line("It asks for this now and then, to be sure it's you."),acts(app?btn("Continue",()=>call("arlo-code",{})):btn("Enter Code",()=>showPad({size:6,name:"Verification code",say:"The six digits from Arlo's "+where,yes:"Continue",wait:"Checking",done:v=>call("arlo-code",{code:v})})),btn(app?"Ask Again":"Send A New Code",()=>call("arlo-resend",{})),btn("Start Over",()=>call("arlo-logout",{})))]}
@@ -2751,10 +2779,22 @@ function cameras(){const a=S.arlo;if(!a){zoomed=null;return[]}const note=(x,hot)
   if(a.busy)return[head(...said),line("This can take up to a minute.")];
   return[head(...said),line("Use a second Arlo account that you shared your cameras with. Your main one could get signed out of the Arlo app."),line("Arlo has no other way to stay signed in, so "+here()+" saves the password in a private file. Signing out deletes it."),el("div",{className:"acts",style:"margin:14px 4px"},el("button",{className:"btn",textContent:"Sign In To Arlo",onclick:()=>openBoard({title:"Email for your second Arlo account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"Arlo password for "+email,secret:true,yes:"Sign In",ok:v=>v.length>0,done:v=>call("arlo-login",{email,password:v})});return true}})}))]}
  const ask=!a.asks?[]:kiosk?[acts(btn("Get A New Code",()=>call("arlo-resend",{})))]:[line("On "+here()+"'s own screen, use this tab to enter one. Without a screen, open a terminal or connect with SSH, then type:"),ssh()];
- const one=a.cameras.find(c=>c.id==zoomed),list=one?[one]:a.cameras;if(!one)zoomed=null;
- return[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting")),...ask,el("div",{className:"grid cams"+(one||list.length==1?" one":"")},...list.map(c=>{const low=c.battery!=null&&c.battery<=20&&!c.charging,look=el("button",{className:"look",onclick:()=>{zoomed=one?null:c.id;delete fitted["view-cameras"];shown="";draw();first();fit()}},film(c,"page"),...(c.picture?[]:[el("span",{className:"stat",textContent:"No picture yet"})]));look.setAttribute("aria-label",(one?"Show all cameras":"Show "+c.name+" larger"));
-  const take=el("button",{className:"btn",textContent:c.taking?"Taking...":"New Picture",disabled:c.taking||!a.live||c.off||c.online===false,onclick:()=>call("arlo-picture",{id:c.id})});take.setAttribute("aria-label",take.textContent+", "+c.name);
-  return el("div",{className:"tile cam"},look,el("div",{className:"under"},el("div",{},el("b",{textContent:c.name}),el("span",{className:c.note||c.off||c.online===false?"hot":"stat",textContent:c.off?"Switched off in the Arlo app":c.online===false?"Not connected":c.note||(c.at?hours(c.at):"")}),c.battery==null?"":el("span",{className:low?"hot":"stat",textContent:"Battery "+c.battery+"%"+(c.charging?", charging":low?", low":"")})),take))}))]}
+ const grid=el("div",{className:"cams"},...a.cameras.map(c=>{const [words,hot]=told(c),b=el("button",{className:"shot",onclick:()=>{zoomed=c.id;full()}},film(c,"page"),el("span",{className:"under"},el("b",{textContent:c.name}),el("span",{className:hot?"hot":"stat",textContent:words||(c.picture?"":"No picture yet")})));b.setAttribute("aria-label",c.name+(words?", "+words:"")+". Open full screen");return b}));
+ const fine=kiosk&&a.live&&!a.problem&&!said.length;  // then the pictures get all the room
+ return[...(fine?[]:[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting"))]),...ask,...(!a.cameras.length&&a.all.length?[line("Every camera is hidden. To show one, tap Settings, then turn it on.")]:[]),grid]}
+// What to know about a camera in a few words, and whether it is trouble.
+function told(c){const low=c.battery!=null&&c.battery<=20&&!c.charging,power=c.battery==null?"":"Battery "+c.battery+"%"+(c.charging?", charging":low?", low":""),bad=c.off?"Switched off in the Arlo app":c.online===false?"Not connected":c.note;return bad?[bad,true]:c.taking?["Taking a picture..."]:[[c.at&&hours(c.at),power].filter(Boolean).join(" \u00b7 "),low]}
+// All of them on one screen: as many next to each other as makes the pictures largest.
+function spread(){const g=document.querySelector("#cameras .cams"),n=g?.children.length;if(!n)return false;const gap=8,W=g.clientWidth,H=document.querySelector("main").getBoundingClientRect().bottom-8-g.getBoundingClientRect().top;let best=0,columns=1;for(let c=1;c<=n;c++){const r=Math.ceil(n/c),w=Math.min((W-gap*(c-1))/c,(H-gap*(r-1))/r*16/9);if(w>best){best=w;columns=c}}best=Math.floor(best);g.style.gridTemplateColumns=`repeat(${columns},${best}px)`;g.style.setProperty("--shot",best+"px");return true}
+// One camera on the whole screen.
+function full(){const box=$("full"),c=$("view-cameras").hidden?null:S?.arlo?.signed&&S.arlo.cameras.find(c=>c.id==zoomed);if(!c){zoomed=null;if(!box.hidden){box.hidden=true;box.replaceChildren()}return}
+ const [words,hot]=told(c),a=S.arlo,shut=()=>{const id=zoomed;zoomed=null;full();[...document.querySelectorAll("#cameras .shot")][a.cameras.findIndex(x=>x.id==id)]?.focus({preventScroll:true})},opened=box.hidden;
+ const key=JSON.stringify([c,a.live]);if(!opened&&box.dataset.key==key)return;box.dataset.key=key;
+ if(opened){const take=el("button",{className:"btn",id:"full-take"}),close=el("button",{className:"btn",id:"full-shut",textContent:"Close",onclick:shut});box.replaceChildren(el("div",{id:"full-film",onclick:shut}),el("div",{id:"full-bar"},el("span",{},el("b",{}),el("span",{})),take,close));box.hidden=false;close.focus({preventScroll:true})}
+ box.setAttribute("aria-label",c.name);const seen=film(c,"full");if($("full-film").firstChild!=seen)$("full-film").replaceChildren(seen);
+ const [name,say]=$("full-bar").firstChild.children;name.textContent=c.name;say.className=hot?"hot":"stat";say.textContent=words||(c.picture?"":"No picture yet");
+ const take=$("full-take");take.textContent=c.taking?"Taking...":"New Picture";take.disabled=c.taking||!a.live||c.off||c.online===false;take.onclick=()=>call("arlo-picture",{id:c.id})}
+addEventListener("keydown",e=>{if(e.key=="Escape"&&!$("full").hidden)$("full-shut").click()});
 async function flushAim(){const a=aim;if(!a)return;clearTimeout(a.timer);await call("thermostat",{what:a.what,value:a.value});if(aim===a){aim=null;shown="";draw();fit()}}
 function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
  if(!r)return[head(!d.problem?note("Looking for the dish"):d.problem=="away"?note("The dish can't be reached",true):note("The dish answered in a way this version doesn't understand. Its software may have changed.",true)),
@@ -2769,7 +2809,7 @@ const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted
 function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#cameras,#forecast,#list")?blocks(e):[e])}
 let measured="";
 function tabs(){const key=[$("tabs").textContent,$("tabs").className.replace("long","").trim(),$("tabs").offsetWidth,document.documentElement.dataset.theme].join("|");if(key==measured)return;measured=key;const all=[...$("tabs").children].filter(b=>b.offsetWidth),l=$("tabs").classList;l.remove("long");l.toggle("long",all.some(b=>b.scrollWidth>b.clientWidth+1||b.getBoundingClientRect().right>innerWidth||innerWidth>700&&parseFloat(getComputedStyle(b).fontSize)<12))}
-function fit(){if(!kiosk)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
+function fit(){if(!kiosk)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}if(v.id=="view-cameras"){v.style.setProperty("--z",1);if(spread()){$("pages").classList.remove("on");v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));return}}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
  // Growing back waits a while, so the text does not keep changing size.
@@ -2800,7 +2840,7 @@ const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","w
 let tab="pis",before="pis",widgets=false;try{widgets=localStorage.layout=="widgets"}catch{}
 const shows=v=>!$("tab-"+v)?.hidden&&(v!="home"||widgets);
 function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&shows(v))||(widgets?"home":S?.tabs?.find(shows)||"pis"),extra=on=="settings";if(!extra)tab=on;if(!extra&&on!="weather")before=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}
- document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");$("settings").textContent=extra?"Done":"Settings";$("crumb").hidden=!extra;title();fit()}
+ document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");full();$("settings").textContent=extra?"Done":"Settings";$("crumb").hidden=!extra;title();fit()}
 function title(){const on=VIEWS.find(v=>!$("view-"+v).hidden);$("date").textContent=widgets&&on!="home"?nameOf(on,true):S?.date||""}
 const go=v=>{history.pushState(null,"","#"+v);first();view();scrollTo(0,0)};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
@@ -2828,7 +2868,7 @@ const CARDS={
   return{name:"Starlink",main:r.online?"Online":"Offline",lv:r.online?0:3,long:true,lines:[...(r.alerts[0]||r.blocked_now?[[r.alerts[0]||"Something is in the way","hot"]]:[]),["\u2193 "+rate(r.down)],["\u2191 "+rate(r.up),"","less"]]}},
  thermostat(){const t=S.thermostat,r=t?.reading,u=myUnit(),say=(x,hot)=>({name:"Thermostat",main:"--",lines:[[x,hot?"hot":""]]});if(!t?.signed)return say("Tap to sign in");if(!r)return t.problem?say("Can't be reached",true):say("Reading it");if(!r.connected)return say("Not connected",true);const deg=c=>mild(c,u);
   return{name:"Thermostat",main:deg(r.inside)+(r.inside==null?"":u),lines:[...(r.alert?[["It has a message","hot"]]:[]),[{heating:"Heating",cooling:"Cooling",fan:"Fan running",extra:"Extra heat running",idle:r.mode=="off"?"Off":"Idle"}[r.doing]||""],...(r.mode=="off"?[]:[[r.mode=="auto"?"Set to "+deg(r.heat)+" to "+deg(r.cool):"Set to "+deg(r.target),"","less"]])]}},
- cameras(){const a=S.arlo,say=(x,hot)=>({name:"Cameras",main:"--",lines:[[x,hot?"hot":""]]});if(!a?.signed)return say("Tap to sign in");if(!a.cameras.length)return a.problem?say("Can't be reached",true):say("Connecting");
+ cameras(){const a=S.arlo,say=(x,hot)=>({name:"Cameras",main:"--",lines:[[x,hot?"hot":""]]});if(!a?.signed)return say("Tap to sign in");if(!a.cameras.length)return a.all.length?say("All hidden"):a.problem?say("Can't be reached",true):say("Connecting");
   const pictured=a.cameras.filter(c=>c.picture),low=a.cameras.filter(c=>c.battery!=null&&c.battery<=20&&!c.charging)[0],gone=a.cameras.filter(c=>c.online===false)[0],newest=pictured.reduce((x,c)=>!x||(c.newest||0)>(x.newest||0)?c:x,null),trouble=a.problem?"Can't be reached":gone?gone.name+" not connected":low?low.name+" battery "+low.battery+"%":"";
   if(!pictured.length)return{name:"Cameras",main:a.cameras.length+(a.cameras.length==1?" camera":" cameras"),long:true,lines:[[trouble||"No pictures yet",trouble?"hot":""]]};
   return{name:"Cameras",films:pictured.slice(0,pictured.length<4?pictured.length:4).map(c=>({id:c.id,name:c.name,picture:c.picture})),lines:[[trouble||(newest.at?newest.name+", "+hours(newest.at):newest.name),trouble?"hot":""]]}}};
@@ -2844,7 +2884,7 @@ function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("thermostat").replaceChildren(...heating());$("cameras").replaceChildren(...cameras());$("forecast").replaceChildren(...forecast(u));
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("thermostat").replaceChildren(...heating());$("cameras").replaceChildren(...cameras());full();$("forecast").replaceChildren(...forecast(u));
  const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink,thermostat:!S.settings.thermostat,cameras:!S.settings.cameras},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];const order=S.tabs.join(),moved=order!=$("tabs").dataset.order;if(moved){$("tabs").dataset.order=order;$("tabs").append(...S.tabs.map(t=>$("tab-"+t)))}
  {const n=1+Object.values(hide).filter(h=>!h).length;$("tabs").classList.toggle("four",n>3);$("tabs").classList.toggle("five",n>4);
   // The text of the tabs gets smaller as their names get longer, and goes on two lines when that is not enough.
@@ -2878,7 +2918,7 @@ def main():
     load(ARLO_SAVE, arlo)
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON
