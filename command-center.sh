@@ -689,6 +689,7 @@ autostart="$home/.config/labwc/autostart"
 opener=/usr/local/bin/pi-command-center
 keys=/usr/local/bin/pi-ecoflow
 ecobee=/usr/local/bin/pi-ecobee
+arlo=/usr/local/bin/pi-arlo
 as_owner() { sudo -u "$owner" -H "$@"; }
 
 if [ "${1:-}" = --uninstall ]; then
@@ -698,7 +699,7 @@ if [ "${1:-}" = --uninstall ]; then
   remove_gps
   remove_wifi
   remove_updater
-  rm -f "$opener" "$keys" "$ecobee"
+  rm -f "$opener" "$keys" "$ecobee" "$arlo"
   as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
@@ -781,7 +782,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.23"  # goes up with every release of this project
+VERSION = "1.24"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1085,7 +1086,7 @@ def serve(page, state, actions, only_here=()):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center"
-import http.client, math, secrets, struct, urllib.error, urllib.parse, urllib.request
+import email.utils, http.client, math, secrets, struct, urllib.error, urllib.parse, urllib.request, uuid
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
@@ -1260,7 +1261,7 @@ def move_pi(q):
         save(SAVE, config)
 
 # What the Settings page can choose. The first choice is what you get until you change it.
-SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "thermostat": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30),
+SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "thermostat": (False, True), "cameras": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30),
             "theme": ("red", "blue", "green", "purple", "orange", "gray", "matrix", "space", "aurora", "ocean", "campfire"), "motion": (True, False), "gps": (False, True), "layout": ("tabs", "widgets")}
 
 def setting(name): return config["settings"].get(name, SETTINGS[name][0])
@@ -1272,11 +1273,12 @@ def set_setting(q):
         config["settings"][name] = value
         save(SAVE, config)
     if name == "thermostat": heat_wake.set()
+    if name == "cameras": arlo_hang_up(); arlo_wake.set()
     if name == "gps":
         gps_seen.update(where=None, at=-1e9, tried=-1e9, problem=None)
         weather_wake.set()
 
-TABS = ("pis", "power", "network", "starlink", "thermostat")
+TABS = ("pis", "power", "network", "starlink", "thermostat", "cameras")
 
 def tab_order():
     """The tabs from left to right. One that is new in this version goes last."""
@@ -2071,6 +2073,285 @@ def thermostat_state():
         return {"signed": bool(thermostat.get("token")) and not heat_seen["busy"], "code": heat_login.get("by"), "name": now["name"] if now else "ecobee", "reading": reading, "problem": None if now else heat_seen["problem"], "busy": heat_seen["busy"], "note": heat_seen["note"],
                 "others": [{"id": t["id"], "name": t["name"], "on": t["id"] == thermostat.get("id")} for t in heat_seen["all"]] if len(heat_seen["all"]) > 1 else []}
 
+# Arlo cameras, through Arlo's own service with an account that can see them. Arlo has no official
+# way in for home projects, so this signs in the way its website does. A sign-in lasts a few hours
+# and only the password renews it, so the password is kept in a file that only this service can read.
+ARLO_SIGN, ARLO_API = "https://ocapi-app.arlo.com", "https://myapi.arlo.com"
+ARLO_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "arlo.json")
+ARLO_QUIET, ARLO_LIST, ARLO_HUB, ARLO_SLOW = 300, 1800, 1500, 60  # seconds: a silent line, the list of cameras, a word to the base station, a picture
+ARLO_BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+arlo = {}  # {"email", "password", "device": a made-up name for this Pi}; none of it goes to the page
+arlo_pass = {"token": None, "user": None, "until": 0}  # the short sign-in, only in memory
+arlo_turn = threading.RLock()  # one sign-in at a time
+arlo_wake = threading.Event()
+arlo_seen = {"cameras": [], "listed": -1e9, "live": False, "problem": None, "busy": None, "note": None, "stream": None}
+arlo_info = {}  # camera -> what its base station last said, and the picture that was asked for
+arlo_pictures = {}  # camera -> {"data", "at"}, only in memory
+arlo_opener = {"now": None}
+ARLO_WORDS = {
+    "away": "Arlo's service can't be reached. Check the internet connection", "odd": "Arlo gave an answer this version doesn't understand. Its service may have changed", "refused": "Arlo did not accept that",
+    "password": "Arlo did not accept that email and password", "blocked": "Arlo is refusing sign-ins right now. It is tried again later", "mfa": "Arlo wants a verification code for this account, which can't be entered here yet",
+    "signed-out": "Arlo ended the sign-in. Signing in again", "elsewhere": "This Arlo account was signed in somewhere else. Use a second account here. It is tried again later", "none": "This Arlo account has no cameras. Share them with it in the Arlo app",
+    "standby": "Arlo takes no pictures while its mode is Standby", "gone": "Arlo can't find that camera right now", "slow": "No picture came. The camera may be busy or out of reach"}
+arlo_on = lambda: bool(setting("cameras") and arlo.get("password"))
+
+def arlo_json(status, answer):
+    try: got = json.loads(answer)
+    except ValueError: got = None
+    if isinstance(got, dict): return got
+    raise HeatError("blocked" if status in (403, 429) else "away" if status >= 500 else "odd")  # a page from its gatekeeper
+
+def arlo_enter(email, password, device):
+    """Signs in and checks that the sign-in works."""
+    arlo_opener["now"] = urllib.request.build_opener(NoFollow, urllib.request.HTTPCookieProcessor())
+    status, _, answer = heat_ask(arlo_opener["now"], ARLO_SIGN + "/api/auth", json.dumps({"email": email, "password": base64.b64encode(password.encode()).decode(), "language": "en", "EnvSource": "prod"}).encode(), {
+        "Content-Type": "application/json; charset=UTF-8", "Accept": "application/json, text/plain, */*", "Source": "arloCamWeb", "Auth-Version": "2", "X-User-Device-Id": device, "X-User-Device-Type": "BROWSER",
+        "X-User-Device-Automation-Name": "QlJPV1NFUg==", "X-Service-Version": "v3", "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": ARLO_BROWSER})
+    got = arlo_json(status, answer); meta, data = got.get("meta"), got.get("data")
+    if not isinstance(meta, dict): raise HeatError("odd")
+    if status == 429 or "too many" in str(meta.get("message")).lower(): raise HeatError("blocked")
+    if meta.get("code") == 401: raise HeatError("password")
+    if meta.get("code") != 200 or not isinstance(data, dict) or not data.get("token") or not data.get("userId"): raise HeatError("odd")
+    # Arlo switched its verification codes off for everyone in October 2026, and then says so here.
+    if not data.get("authCompleted") and str(data.get("MFA_State") or "").upper() not in ("DISABLED", "NONE"): raise HeatError("mfa")
+    ends = data.get("expiresIn")
+    arlo_pass.update(token=str(data["token"]), user=str(data["userId"]), until=ends - 600 if type(ends) in (int, float) and ends > time.time() + 900 else time.time() + 3600)
+    arlo_call("/hmsweb/users/session/v3")
+
+def arlo_headers(cloud=""):
+    return {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json", "Authorization": arlo_pass["token"] or "", "Auth-Version": "2", "xCloudId": cloud,
+            "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": ARLO_BROWSER}
+
+def arlo_call(path, body=None, cloud=""):
+    status, _, answer = heat_ask(arlo_opener["now"], ARLO_API + path, None if body is None else json.dumps(body).encode(), arlo_headers(cloud))
+    got = arlo_json(status, answer)
+    if got.get("success"): return got.get("data")
+    code = str((got.get("data") or {}).get("error")) if isinstance(got.get("data"), dict) else ""
+    if status == 401 or code == "2015": arlo_pass["until"] = 0; raise HeatError("signed-out")
+    raise HeatError({"4006": "standby", "2217": "gone"}.get(code) or ("blocked" if status in (403, 429) else "away" if status >= 500 else "refused"))
+
+def arlo_send(hub, cloud, action, resource, properties=None, path=None, reply=True):
+    """A message to a base station, which passes it on to its cameras."""
+    me = arlo_pass["user"] + "_web"
+    return arlo_call(path or "/hmsweb/users/devices/notify/" + urllib.parse.quote(hub, safe=""), {"from": me, "to": hub, "action": action, "resource": resource.replace("{me}", me), "publishResponse": reply,
+        "transId": "web!" + secrets.token_hex(8), **({"properties": properties} if properties is not None else {})}, cloud)
+
+def arlo_list():
+    """The cameras on the account, and the newest picture Arlo already has of each."""
+    found, urls = [], {}
+    for d in arlo_call("/hmsweb/v2/users/devices") or []:
+        kind, model = str(d.get("deviceType") or "camera").lower(), str(d.get("modelId") or "").upper()
+        if kind not in ("camera", "doorbell", "arloq", "arloqs") or model.startswith("VMB") or any(c["device"] == d["deviceId"] for c in found): continue
+        device = str(d["deviceId"])
+        found.append({"id": hashlib.sha256(device.encode()).hexdigest()[:12], "device": device, "cloud": str(d.get("xCloudId") or ""), "hub": str(d.get("parentId") or device), "name": str(d.get("deviceName") or "Camera")[:40], "kind": "doorbells" if kind == "doorbell" else "cameras"})
+        if isinstance(d.get("properties"), dict): arlo_note(device, d["properties"])
+        if d.get("presignedLastImageUrl"): urls[device] = (d["presignedLastImageUrl"], None)
+    if not found: raise HeatError("none")
+    with lock: arlo_seen.update(cameras=found, listed=time.monotonic())
+    try:  # recordings of the last week, for accounts that keep them
+        day = lambda ago: time.strftime("%Y%m%d", time.localtime(time.time() - ago * 86400))
+        for v in sorted(arlo_call("/hmsweb/users/library", {"dateFrom": day(7), "dateTo": day(0)}) or [], key=lambda v: v["utcCreatedDate"]):
+            if v.get("presignedThumbnailUrl"): urls[v["deviceId"]] = (v["presignedThumbnailUrl"], v["utcCreatedDate"] / 1000)
+    except HeatError as error:
+        if error.kind == "signed-out": raise
+    except (KeyError, TypeError, AttributeError): pass
+    for c in found:
+        if c["device"] in urls and c["device"] not in arlo_pictures: arlo_fetch(c["device"], *urls[c["device"]])
+
+def arlo_note(device, p):
+    """Keeps what an update says. Each one carries only what changed."""
+    with lock:
+        info = arlo_info.setdefault(device, {})
+        if type(p.get("batteryLevel")) is int and 0 <= p["batteryLevel"] <= 100: info["battery"] = p["batteryLevel"]
+        if type(p.get("chargingState")) is str: info["charging"] = p["chargingState"].lower() == "on"
+        if type(p.get("connectionState")) is str: info["online"] = p["connectionState"].lower() != "unavailable"
+        if type(p.get("privacyActive")) is bool: info["off"] = p["privacyActive"]
+
+def arlo_fetch(device, address, at=0):
+    """Gets one picture. The address itself lets anyone in, so it is never logged or passed on."""
+    def run():
+        data, when = b"", at
+        try:
+            if not str(address).startswith(ARLO_PICTURES): raise ValueError
+            with heat_plain.open(urllib.request.Request(address, headers={"User-Agent": ARLO_BROWSER}), timeout=30) as r:
+                data = r.read(15000001)
+                if when is None:
+                    try: when = email.utils.parsedate_to_datetime(r.headers.get("Last-Modified") or "").timestamp()
+                    except (TypeError, ValueError): pass
+        except (OSError, http.client.HTTPException, ValueError): data = b""
+        with lock:
+            info = arlo_info.setdefault(device, {})
+            good = data[:2] == b"\xff\xd8" and len(data) <= 15000000
+            if at == 0 and info.pop("asked", None) and not good: info["note"] = "slow"
+            when = time.time() if when == 0 else when
+            if good and arlo_pass["token"] and any(c["device"] == device for c in arlo_seen["cameras"]) and (when or 0) >= (arlo_pictures.get(device, {}).get("at") or 0): arlo_pictures[device] = {"data": data, "at": when, "key": secrets.token_hex(4)}
+    threading.Thread(target=run, daemon=True).start()
+ARLO_PICTURES = "https://"
+
+def arlo_event(e):
+    """One message from Arlo: a new picture, or something about a camera."""
+    if e.get("action") == "logout": arlo_pass["until"] = 0; raise HeatError("elsewhere")
+    what, p = str(e.get("resource") or ""), e.get("properties") or e.get("states")
+    if what == "devices":
+        for device, said in (e.get("devices") if isinstance(e.get("devices"), dict) else {}).items():
+            if isinstance(said, dict): arlo_note(device, said.get("properties") if isinstance(said.get("properties"), dict) else said)
+    elif what.startswith(("cameras/", "doorbells/")):
+        device = what.split("/")[1]; p = p if isinstance(p, dict) else {}
+        arlo_note(device, p)
+        address = p.get("presignedFullFrameSnapshotUrl") or p.get("presignedLastImageUrl")
+        if address: arlo_fetch(device, address)
+        elif isinstance(e.get("error"), dict):
+            with lock:
+                info = arlo_info.setdefault(device, {})
+                if info.pop("asked", None): info["note"] = "standby" if str(e["error"].get("code")) == "4006" else "refused"
+    elif e.get("deviceId") and e.get("presignedLastImageUrl"): arlo_fetch(str(e["deviceId"]), e["presignedLastImageUrl"])
+
+def arlo_ask_hubs():
+    """A base station says nothing until it is asked, and forgets who asked after a while."""
+    for hub, cloud in {c["hub"]: c["cloud"] for c in arlo_seen["cameras"] if c["hub"] != c["device"]}.items():
+        try:
+            arlo_send(hub, cloud, "set", "subscriptions/{me}", {"devices": [hub]}, reply=False)
+            arlo_send(hub, cloud, "get", "devices")
+        except HeatError as error:
+            if error.kind == "signed-out": raise
+
+def arlo_listen():
+    """Follows Arlo's messages until the line goes quiet or the sign-in needs renewing. False if Arlo cut it off."""
+    asked, words = None, []
+    request = urllib.request.Request(ARLO_API + "/hmsweb/client/subscribe", headers={"Authorization": arlo_pass["token"], "Auth-Version": "2", "SchemaVersion": "1", "Accept": "text/event-stream", "Cache-Control": "no-cache",
+        "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": "(iPhone15,2 18_1_1) iOS Arlo 5.4.3"})
+    try:
+        with arlo_opener["now"].open(request, timeout=ARLO_QUIET) as r:
+            with lock: arlo_seen["stream"] = r
+            while arlo_on() and time.time() < arlo_pass["until"]:
+                line = r.readline(2000000)
+                if not line: return not arlo_on()
+                line = line.rstrip(b"\r\n")
+                if line.startswith(b"data:"): words.append(line[5:].strip())
+                if line or not words: continue
+                try: e = json.loads(b"\n".join(words))
+                except ValueError: e = None
+                words = []
+                if not isinstance(e, dict): continue
+                if asked is None: arlo_seen.update(live=True, problem=None)
+                if asked is None or time.monotonic() - asked > ARLO_HUB: asked = time.monotonic(); arlo_ask_hubs()
+                if e.get("status") != "connected": arlo_event(e)
+        return True
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code == 401: arlo_pass["until"] = 0
+        raise HeatError("signed-out" if error.code == 401 else "blocked" if error.code in (403, 429) else "away")
+    except TimeoutError: return True  # nothing happened for a while, which is normal
+    except (OSError, http.client.HTTPException, ValueError):
+        if asked is None and arlo_on(): raise HeatError("away")
+        return not arlo_on()
+    finally:
+        with lock: arlo_seen.update(stream=None, live=False)
+
+def arlo_hang_up():
+    """Ends the line to Arlo at once, instead of when it next says something."""
+    with lock: stream = arlo_seen["stream"]
+    try:
+        with socket.socket(fileno=os.dup(stream.fileno())) as s: s.shutdown(socket.SHUT_RDWR)
+    except (OSError, ValueError, AttributeError): pass
+
+def arlo_forget(note=None):
+    with lock:
+        arlo.clear(); arlo_info.clear(); arlo_pictures.clear(); arlo_pass.update(token=None, user=None, until=0); arlo_seen.update(cameras=[], listed=-1e9, problem=None, note=note)
+        try: os.unlink(ARLO_SAVE)
+        except FileNotFoundError: pass
+    arlo_hang_up()
+
+def watch_arlo():
+    fails = 0
+    while True:
+        arlo_wake.clear()
+        if not arlo_on(): arlo_wake.wait(3600); time.sleep(.2); continue
+        began = time.monotonic()
+        try:
+            with arlo_turn:
+                if not arlo_on(): continue
+                if time.time() >= arlo_pass["until"]: arlo_enter(arlo["email"], arlo["password"], arlo["device"])
+                if time.monotonic() - arlo_seen["listed"] > ARLO_LIST: arlo_list()
+            fails = 0 if arlo_listen() or time.monotonic() - began > 20 else fails + 1
+        except Exception as error:  # nothing about it goes to the log, because it may hold an address or the password
+            kind = error.kind if isinstance(error, HeatError) else "odd"
+            if kind == "password": arlo_forget("Arlo no longer accepts the saved password, so it was deleted here. Sign in again")
+            elif arlo_on(): arlo_seen["problem"] = ARLO_WORDS[kind]
+            fails = 1 if time.monotonic() - began > 900 else fails + 1
+        if fails and arlo_on(): arlo_wake.wait((5, 60, 300, 900, 3600)[min(fails, 5) - 1])  # guessing often would only get this Pi blocked
+
+def login_arlo(q):
+    email, password = q.get("email"), q.get("password")
+    if type(email) is not str or not re.fullmatch(r"[^\s@]+@[^\s@]+", email) or len(email) > 200: raise Bad("That is not an email address.")
+    if type(password) is not str or not 0 < len(password) <= 200: raise Bad("Type your Arlo password.")
+    with lock:
+        if arlo: raise Bad("An Arlo account is already signed in.")
+        if arlo_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
+        arlo_seen.update(busy="Signing in", note=None)
+    def run():
+        note, device = None, str(uuid.uuid4())
+        try:
+            with arlo_turn:
+                arlo_enter(email, password, device); arlo_list()
+                with lock: arlo.update(email=email, password=password, device=device); save(ARLO_SAVE, arlo)
+        except Exception as error:
+            note = ARLO_WORDS[error.kind if isinstance(error, HeatError) else "odd"].replace(". It is tried again later", ". Wait a while, then try again"); arlo_forget()
+        with lock: arlo_seen.update(busy=None, note=note)
+        arlo_wake.set()
+    threading.Thread(target=run, daemon=True).start()
+
+def logout_arlo(q):
+    """Deletes the password, the sign-in and every picture here, and ends the sign-in at Arlo."""
+    headers, opener = arlo_headers(), arlo_opener["now"]
+    signed = arlo_pass["token"]; arlo_forget()
+    if signed:
+        try: opener.open(urllib.request.Request(ARLO_API + "/hmsweb/logout", b"{}", headers, method="PUT"), timeout=10).close()
+        except (OSError, http.client.HTTPException): pass
+
+def take_picture(q):
+    """Asks one camera for a new picture. It wakes the camera, so this only happens on a tap."""
+    with lock:
+        camera = next((c for c in arlo_seen["cameras"] if c["id"] == q.get("id")), None)
+        if not camera or not arlo_on(): raise Bad("That camera is no longer here.")
+        if not arlo_seen["live"]: raise Bad("Not connected to Arlo yet. Try again in a moment.")
+        info = arlo_info.setdefault(camera["device"], {})
+        if time.monotonic() - info.get("asked", -1e9) < ARLO_SLOW: return
+        info["asked"] = time.monotonic(); info.pop("note", None)
+    try: arlo_send(camera["hub"], camera["cloud"], "set", camera["kind"] + "/" + camera["device"], {"activityState": "fullFrameSnapshot"}, "/hmsweb/users/devices/fullFrameSnapshot")
+    except HeatError as error:
+        with lock: info.pop("asked", None); info["note"] = error.kind
+        if error.kind == "signed-out": arlo_hang_up()
+
+def camera_picture(name):
+    """The newest picture of a camera, for the page."""
+    with lock:
+        camera = next((c for c in arlo_seen["cameras"] if c["id"] == name), None)
+        return arlo_pictures.get(camera["device"], {}).get("data") if camera and arlo_on() else None
+
+def arlo_state():
+    """None while the tab is switched off."""
+    if not setting("cameras"): return None
+    def shown(c):
+        info, picture = arlo_info.get(c["device"], {}), arlo_pictures.get(c["device"])
+        if time.monotonic() - info.get("asked", 1e18) > ARLO_SLOW: info.pop("asked"); info["note"] = "slow"
+        at = picture and picture["at"] and time.localtime(picture["at"])
+        return {"id": c["id"], "name": c["name"], "battery": info.get("battery"), "charging": bool(info.get("charging")), "online": info.get("online"), "off": bool(info.get("off")), "taking": "asked" in info,
+                "note": ARLO_WORDS[info["note"]] if info.get("note") else None, "picture": picture and picture["key"], "newest": picture["at"] if picture else None,
+                "at": at and ("" if at[:3] == time.localtime()[:3] else time.strftime("%B ", at) + str(at.tm_mday) + ", ") + time.strftime("%H:%M", at)}
+    with lock: return {"signed": bool(arlo) and not arlo_seen["busy"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_seen["cameras"]]}
+
+class Pictures(Handler):
+    """The page's usual server, with the camera pictures behind the same sign-in."""
+    def do_GET(self):
+        name = re.fullmatch(r"/camera/([0-9a-f]{12})", self.path)
+        if not name: return super().do_GET()
+        if not self.allowed(): return
+        data = camera_picture(name[1])
+        if data: self.reply(200, "image/jpeg", data)
+        else: self.reply(404, "text/plain", b"Not found")
+Handler = Pictures  # serve() uses this one
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -2095,7 +2376,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
@@ -2128,7 +2409,7 @@ main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;
 .over{position:fixed;inset:0;z-index:8;background:#000b;display:grid;place-items:center}.go{background:var(--act)}
 @media(max-width:600px){html:not(.fit,.widgets).wx #date{display:none}html:not(.fit,.widgets).wx #weather{margin-left:auto}}
 #crumb{display:flex;align-items:center;gap:14px;margin:14px 4px 8px}.fit #crumb{margin:8px 2px 4px;min-height:var(--tap)}#crumb h2{font-size:22px}#up{flex:none;min-height:var(--tap,44px);padding:4px 14px}
-.menu{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:8px 12px;margin:8px 4px}.fit .menu{grid-template-columns:1fr 1fr;gap:7px 10px;margin:4px 0}.item{display:flex;align-items:center;gap:10px;text-align:left;background:var(--tile)}.item b{flex:none;max-width:70%}.item .stat{flex:1;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:400}.item i{font-style:normal;opacity:.6;font-size:22px;line-height:1}
+.menu{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:8px 12px;margin:8px 4px}.fit .menu{grid-template-columns:1fr 1fr;gap:7px 10px;margin:4px 0}@media(min-width:700px){.fit .menu{grid-template-columns:repeat(3,1fr)}}.item{display:flex;align-items:center;gap:10px;text-align:left;background:var(--tile)}.item b{flex:none;max-width:70%}.item .stat{flex:1;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:400}.item i{font-style:normal;opacity:.6;font-size:22px;line-height:1}
 .themes{grid-template-columns:repeat(auto-fill,minmax(min(100%,170px),1fr));gap:8px;margin:8px 4px}.fit .themes{grid-template-columns:repeat(auto-fill,minmax(min(100%,170px),1fr))!important}.themes .btn{display:flex;align-items:center;gap:10px;text-align:left;background:var(--tile);padding:8px 12px}.themes .btn[aria-pressed=true]{background:var(--act)}.dot{width:26px;height:26px;border-radius:50%;flex:none;background:linear-gradient(135deg,var(--act) 50%,var(--bg) 50%);box-shadow:0 0 0 2px #ffffff8c}
 #list .row{background:var(--tile);border-radius:14px;padding:10px 14px;max-width:none;margin:10px 0}#list b{font-size:21px;margin-right:10px}
 #sheet form{background:var(--tile);border-radius:14px;padding:min(18px,3vh) 18px;margin:0;width:min(640px,96vw);max-height:100%;overflow:auto;gap:min(12px,2vh) 14px;grid-template-columns:1fr 1fr}#sheet h2,#sheet p,#sheet .acts{grid-column:1/-1;margin:0}#sheet p:empty{display:none}#sheet input{min-height:clamp(38px,10vh,48px);padding:4px 12px}#sheet .acts{flex-wrap:nowrap}#sheet .acts .btn{flex:1 1 auto;white-space:nowrap;font-size:min(18px,3.4vw,5.4vh);min-height:clamp(38px,10vh,48px);padding:4px 8px}@media(max-width:460px){#sheet form{grid-template-columns:1fr}}
@@ -2148,23 +2429,28 @@ form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1
 #cards{display:grid;grid-template-columns:repeat(2,1fr);grid-auto-rows:minmax(168px,1fr);gap:12px;margin-top:12px}#cards.odd>.first{grid-column:span 2}
 @media(min-width:601px),(orientation:landscape){#cards{grid-template-columns:repeat(3,1fr)}#cards.n1{grid-template-columns:1fr}#cards:is(.n2,.n4){grid-template-columns:1fr 1fr}#cards.odd:is(.n1,.n3)>.first{grid-column:auto}html:not(.fit) #cards{min-height:calc(100dvh - 110px)}}
 @media(orientation:portrait){#cards,#cards:is(.n2,.n4){grid-template-columns:1fr 1fr}#cards.odd:is(.n1,.n3)>.first{grid-column:span 2}}
+@media(orientation:landscape){.fit #cards.n7{grid-template-columns:repeat(4,1fr)}}
 .fit #cards{gap:8px;margin-top:8px;grid-auto-rows:minmax(0,1fr)}
 button.card{container-type:size;min-height:0;padding:0;overflow:hidden;position:relative}button.card *{pointer-events:none}.card>span{position:absolute;inset:0;padding:min(14px,8cqh) min(16px,7cqw);display:flex;flex-direction:column;gap:min(6px,3cqh)}
 .card span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.card .name{font-size:clamp(13px,min(10cqh,7cqw),23px);font-weight:700;color:var(--soft);flex:none}.card .main{font-size:clamp(20px,min(24cqh,15cqw),66px);font-weight:800;line-height:1.1;flex:none}.card .main.long{font-size:clamp(17px,min(18cqh,11cqw),46px)}
 .card .lines{display:flex;flex-direction:column;justify-content:flex-end;gap:min(3px,1cqh);flex:1;min-height:0}.card .lines>span{font-size:clamp(13px,min(10.5cqh,7.2cqw),25px);line-height:1.25;flex:none}.card .pair{display:flex;justify-content:space-between;gap:10px}.card .pair>:first-child{flex:none;max-width:55%}
 .card .bar{height:min(10px,6cqh);border-radius:5px;background:var(--off);flex:none}.card .bar>i{display:block;height:100%;border-radius:5px;background:var(--good)}.card .bar.lv1>i{background:#ffd166}.card .bar.lv3>i{background:#ff7b7b}
 @container (max-height:125px){.card .lines>.less{display:none}}
+.film{display:block;width:100%;height:100%;object-fit:cover;background:#0006}.look{display:block;position:relative;padding:0;border:0;border-radius:10px;overflow:hidden;background:none;color:inherit;font:inherit;cursor:pointer;aspect-ratio:16/9;width:100%}.look>.stat{position:absolute;inset:0;display:grid;place-items:center}
+.cams{grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr))}.fit .grid.cams{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))!important}.cams.one,.fit .grid.cams.one{grid-template-columns:minmax(0,min(100%,960px))!important}.fit .cams.one .look{aspect-ratio:auto;height:max(170px,calc(100vh - 245px))}.fit .cams.one .film{object-fit:contain}.cam{padding:10px;justify-content:start}.under{display:flex;justify-content:space-between;align-items:center;gap:10px}.under>div{display:flex;flex-wrap:wrap;gap:0 12px}.under b{flex-basis:100%}.under .btn{flex:none;font-size:16px;padding:8px 12px}.under .btn:disabled{opacity:.5}
+.card>.films{padding:0;display:grid;grid-template-columns:1fr;gap:2px}.card>.films.f2,.card>.films.f4{grid-template-columns:1fr 1fr}.card>.films.f3{grid-template-columns:1fr 1fr}.films.f3>:first-child{grid-row:span 2}.films .film{min-height:0}.card>.over-film{background:linear-gradient(#000a,transparent 38%,transparent 62%,#000b)}.over-film .name,.over-film .stat{color:#fff}
 #grow{position:fixed;z-index:3;background:var(--tile);border-radius:14px;transform-origin:0 0;pointer-events:none;will-change:transform,opacity}
 </style><script>
 // The last theme goes on before anything shows, because Safari picks the color of its own bar from the top of the page as it opens.
 const wear=t=>{document.documentElement.dataset.theme=t;document.querySelector("meta[name=theme-color]").content=getComputedStyle(document.documentElement).getPropertyValue("--head").trim()};
 let opened="red";try{opened=localStorage.theme||"red"}catch{}wear(opened);
-</script></head><body><canvas id="sky" hidden></canvas><header><div><div id="host"></div><div id="time"></div></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">Home</button><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button></div></header><main><p id="msg" role="status"></p>
+</script></head><body><canvas id="sky" hidden></canvas><header><div><div id="host"></div><div id="time"></div></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">Home</button><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button><button role="tab" id="tab-cameras" aria-controls="view-cameras" hidden>Cameras</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-home" class="view" role="region" aria-label="Home" hidden><div id="cards"></div></div>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
 <div id="view-thermostat" class="view" role="tabpanel" aria-labelledby="tab-thermostat" hidden><div id="thermostat"></div></div>
+<div id="view-cameras" class="view" role="tabpanel" aria-labelledby="tab-cameras" hidden><div id="cameras"></div></div>
 <div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
 <nav id="crumb" aria-label="Settings" hidden><button class="btn" id="up"></button><h2 id="topic"></h2></nav>
 <div id="view-settings" class="view" role="region" aria-label="Settings" hidden><div class="area" id="area-menu"></div><div class="area" id="area-pis" hidden><div id="list"></div><div class="acts" style="margin:14px 4px"><button class="btn" id="add">Add A Pi</button><button class="btn" id="name-pis">Rename Tab</button></div></div><div class="area" id="area-wifi" hidden></div><div class="area" id="area-screen" hidden><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></div><div class="area" id="area-page" hidden></div></div>
@@ -2224,13 +2510,13 @@ function reopen(){if(!rebar||S.settings.theme==opened||!$("sheet").hidden||!$("p
 addEventListener("resize",()=>{if(S?.settings)paint()});document.addEventListener("visibilitychange",()=>{if(S?.settings)paint()});
 const unit=own=>S.settings.unit||own;
 const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
-const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",weather:"Weather",settings:"Settings"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
+const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",cameras:"Cameras",weather:"Weather",settings:"Settings"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
 // A name you gave a tab counts everywhere. Without one, widgets and Settings use the short name.
 const nameOf=(t,short)=>S?.names?.[t]||short&&SHORT[t]||NAMES[t];
 const rename=t=>openBoard({title:"New name, up to 20 letters. Leave it empty for "+(widgets&&SHORT[t]||NAMES[t])+".",text:S.names?.[t]||"",max:20,yes:"Save",ok:()=>true,done:v=>call("name-tab",{tab:t,name:v})});
 // Settings: a list of topics, and each opens its own small page.
-const PAGES=["power","network","starlink","thermostat"];
-const topics=()=>[["pis",nameOf("pis",true),()=>{const n=S.pis.length;return n?S.pis.filter(p=>p.state).length+" of "+n+" online":"Add one"}],["main","Main Screen",()=>widgets?"Widgets":"Tabs"],["weather","Weather",()=>S.weather.zip_name?.split(",")[0]||S.weather.zip||(S.weather.gps?"GPS":"Not set up")],...(kiosk?[["wifi","Wi-Fi",()=>S.wifi?.networks?.find(n=>n.on)?.ssid||""]]:[]),
+const PAGES=["power","network","starlink","thermostat","cameras"];
+const topics=()=>[["pis",nameOf("pis",true),()=>{const n=S.pis.length,on=S.pis.filter(p=>p.state).length;return n?on==n?"All online":on+" of "+n:"Add one"}],["main","Main Screen",()=>widgets?"Widgets":"Tabs"],["weather","Weather",()=>S.weather.zip_name?.split(",")[0]||S.weather.zip||(S.weather.gps?"GPS":"Not set up")],...(kiosk?[["wifi","Wi-Fi",()=>S.wifi?.networks?.find(n=>n.on)?.ssid||""]]:[]),
  ...S.tabs.filter(t=>PAGES.includes(t)).map(t=>[t,nameOf(t,true),()=>S.settings[t]?"On":"Off"]),...(kiosk?[["screen","Brightness",()=>S.screen?S.screen.level+"%":""]]:[]),["theme","Theme",()=>THEMES.find(([k])=>k==S.settings.theme)?.[1]||""],["clock","Clock",()=>S.settings.clock+" Hour"],["units","Temperatures",()=>"\u00b0"+unit("F")]];
 function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>el("div",{className:"opt"},el("span",{textContent:words}),el("div",{},...k)),named=(b,label)=>{b.setAttribute("aria-label",label);return b},grid=(...k)=>[el("div",{className:"grid opts"},...k)],line=t=>el("p",{className:"stat",style:"margin:8px 4px;max-width:640px",textContent:t});
  const show=(name,words,label=words)=>{const on=S.settings[name],b=named(el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)}),label);b.setAttribute("role","switch");b.setAttribute("aria-checked",on);return opt(words,b)};
@@ -2249,7 +2535,8 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
  const page=t=>[...grid(show(t,widgets?"Show this widget":"Show this tab",nameOf(t,widgets)),opt("Name: "+nameOf(t,widgets),nameButton(t)),...(t=="thermostat"?[degrees()]:[])),
   ...(t=="network"&&kiosk?[el("div",{className:"menu"},item("wifi","Wi-Fi",S.wifi?.networks?.find(n=>n.on)?.ssid||"","to-wifi"))]:[]),
   ...(t=="power"?[S.ecoflow?el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"remove-ecoflow","Remove EcoFlow Keys","Tap Again To Remove")):line("No EcoFlow keys yet. Its page says how to add them.")]:[]),
-  ...(t=="thermostat"&&kiosk&&S.thermostat?.signed?[el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"thermostat-logout","Sign Out Of Ecobee","Tap Again To Sign Out"))]:[])];
+  ...(t=="thermostat"&&kiosk&&S.thermostat?.signed?[el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"thermostat-logout","Sign Out Of Ecobee","Tap Again To Sign Out"))]:[]),
+  ...(t=="cameras"&&kiosk&&S.arlo?.signed?[el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"arlo-logout","Sign Out Of Arlo","Tap Again To Sign Out"))]:[])];
  const own=PAGES.includes(area)?page(area):PAGE[area]?.();if(own)$("area-page").replaceChildren(...own);
 }
 // Wi-Fi of the Pi this screen is on, and only from this screen.
@@ -2360,6 +2647,20 @@ function heating(){const t=S.thermostat;if(!t)return[];const u=myUnit(),r=t.read
  return[head(t.name,...said,note(status),...(how?[note(how)]:[]),...(r.alert?[note(r.alert,true)]:[])),...pick,el("div",{className:"grid three"},box("Inside",u=="C"&&r.inside!=null?r.inside.toFixed(1)+"\u00b0C":deg(r.inside),r.humidity==null?"":"Humidity "+Math.round(r.humidity)+"%"),...(r.mode=="auto"?[turn("heat","Heat to"),turn("cool","Cool to")]:r.mode=="off"?[box("Set to","Off","No heating or cooling")]:[turn("target",r.mode=="cool"?"Cool to":"Heat to")])),
   el("div",{className:"grid opts"},row("Mode",...r.modes.map(m=>m=="off"&&r.mode!="off"?sureButton("","thermostat","Off","Tap Again To Turn Off",0,{what:"mode",value:"off"}):choice("mode",m,r.mode==m,"Mode",m=="aux"?"Aux Heat":T(m)))),
    ...(r.comforts.length?[row("Comfort",...r.comforts.map(c=>choice("comfort",c.ref,r.comfort==c.ref,"Comfort",c.name)),...(r.hold?[btn("Resume Schedule",()=>send("resume",true))]:[]))]:[]),...(r.fan?[row("Fan",choice("fan","auto",r.fan=="auto","Fan"),choice("fan","on",r.fan=="on","Fan"))]:[]))]}
+// The cameras. A picture is made smaller once, then drawn wherever it shows, so big ones don't slow a Pi 3 down.
+const films={};let zoomed=null;
+function film(c,where){const f=films[c.id]??={key:null,spots:{},image:null},v=f.spots[where]??=el("canvas",{width:640,height:360,className:"film"});v.setAttribute("role","img");v.setAttribute("aria-label","Latest picture from "+c.name);
+ if(!c.picture){f.key=f.image=null;for(const x of Object.values(f.spots)){x.width=x.width;delete x.dataset.drawn}}else if(c.picture!=f.key){const key=f.key=c.picture;(async()=>{try{const r=await fetch("/camera/"+c.id);if(!r.ok)throw 0;const image=await createImageBitmap(await r.blob(),{resizeWidth:960,resizeQuality:"medium"});if(f.key!=key)return;f.image?.close();f.image=image;for(const x of Object.values(f.spots))show(x,image)}catch{if(f.key==key)setTimeout(()=>{if(f.key==key)f.key=null;shown=""},5000)}})()}
+ function show(x,i){x.width=i.width;x.height=i.height;x.getContext("2d").drawImage(i,0,0);x.dataset.drawn=1}
+ if(f.image&&!v.dataset.drawn)show(v,f.image);return v}
+function cameras(){const a=S.arlo;if(!a){zoomed=null;return[]}const note=(x,hot)=>el("span",{className:hot?"hot":"stat",textContent:x}),line=x=>el("p",{style:"margin:8px 4px;max-width:700px",textContent:x}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Arlo"}),...k),said=a.busy?[note(a.busy+"...")]:a.note?[note(a.note,true)]:[];
+ if(!a.signed){if(!kiosk)return[head(...said),line("Sign in on "+here()+" itself, not in this browser. On its own screen, use this tab. Without a screen, open a terminal or connect with SSH, then type:"),el("p",{style:"margin:8px 4px"},el("code",{style:"font-size:24px;font-weight:700",textContent:"pi-arlo"})),line("Use a second Arlo account that you shared your cameras with.")];
+  if(a.busy)return[head(...said),line("This can take up to a minute.")];
+  return[head(...said),line("Use a second Arlo account that you shared your cameras with. Your main one could get signed out of the Arlo app."),line("Arlo has no other way to stay signed in, so "+here()+" saves the password in a private file. Signing out deletes it."),el("div",{className:"acts",style:"margin:14px 4px"},el("button",{className:"btn",textContent:"Sign In To Arlo",onclick:()=>openBoard({title:"Email for your second Arlo account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"Arlo password for "+email,secret:true,yes:"Sign In",ok:v=>v.length>0,done:v=>call("arlo-login",{email,password:v})});return true}})}))]}
+ const one=a.cameras.find(c=>c.id==zoomed),list=one?[one]:a.cameras;if(!one)zoomed=null;
+ return[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting")),el("div",{className:"grid cams"+(one||list.length==1?" one":"")},...list.map(c=>{const low=c.battery!=null&&c.battery<=20&&!c.charging,look=el("button",{className:"look",onclick:()=>{zoomed=one?null:c.id;delete fitted["view-cameras"];shown="";draw();first();fit()}},film(c,"page"),...(c.picture?[]:[el("span",{className:"stat",textContent:"No picture yet"})]));look.setAttribute("aria-label",(one?"Show all cameras":"Show "+c.name+" larger"));
+  const take=el("button",{className:"btn",textContent:c.taking?"Taking...":"New Picture",disabled:c.taking||!a.live||c.off||c.online===false,onclick:()=>call("arlo-picture",{id:c.id})});take.setAttribute("aria-label",take.textContent+", "+c.name);
+  return el("div",{className:"tile cam"},look,el("div",{className:"under"},el("div",{},el("b",{textContent:c.name}),el("span",{className:c.note||c.off||c.online===false?"hot":"stat",textContent:c.off?"Switched off in the Arlo app":c.online===false?"Not connected":c.note||(c.at?hours(c.at):"")}),c.battery==null?"":el("span",{className:low?"hot":"stat",textContent:"Battery "+c.battery+"%"+(c.charging?", charging":low?", low":"")})),take))}))]}
 async function flushAim(){const a=aim;if(!a)return;clearTimeout(a.timer);await call("thermostat",{what:a.what,value:a.value});if(aim===a){aim=null;shown="";draw();fit()}}
 function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
  if(!r)return[head(!d.problem?note("Looking for the dish"):d.problem=="away"?note("The dish can't be reached",true):note("The dish answered in a way this version doesn't understand. Its software may have changed.",true)),
@@ -2371,7 +2672,7 @@ function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)
 // The Pi's own screen never scrolls. Everything shrinks a little until it fits, but buttons keep their size.
 // If that is not enough, the rest goes on another page. Phones and tablets scroll as usual.
 const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted={};document.documentElement.classList.toggle("fit",kiosk);
-function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#forecast,#list")?blocks(e):[e])}
+function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#cameras,#forecast,#list")?blocks(e):[e])}
 let measured="";
 function tabs(){const key=[$("tabs").textContent,$("tabs").className.replace("long","").trim(),$("tabs").offsetWidth,document.documentElement.dataset.theme].join("|");if(key==measured)return;measured=key;const all=[...$("tabs").children].filter(b=>b.offsetWidth),l=$("tabs").classList;l.remove("long");l.toggle("long",all.some(b=>b.scrollWidth>b.clientWidth+1||b.getBoundingClientRect().right>innerWidth||innerWidth>700&&parseFloat(getComputedStyle(b).fontSize)<12))}
 function fit(){if(!kiosk)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
@@ -2400,7 +2701,7 @@ const AREAS=["menu","pis","wifi","screen","page"];
 function openArea(a,from=a=="menu"?[]:["menu"]){if(!kiosk&&(a=="wifi"||a=="screen"))a="menu";area=a;trail=from;shown="";if(S)options(myUnit());for(const k of AREAS)$("area-"+k).hidden=k!=(AREAS.includes(a)?a:"page");crumb();first();if(a=="wifi"&&S?.wifi&&!S.wifi.busy&&Date.now()-searched>20000){searched=Date.now();call("wifi-scan",{})}else fit()}
 function crumb(){const say=k=>k=="menu"?"Settings":S&&topics().find(([t])=>t==k)?.[1]||"",back=trail.at(-1);$("topic").textContent=say(area);$("up").hidden=!back;$("up").textContent="\u2039 "+(back=="menu"?"All Settings":back?say(back):"")}
 $("up").onclick=()=>{openArea(trail.at(-1),trail.slice(0,-1));scrollTo(0,0)};
-const VIEWS=["home","pis","power","network","starlink","thermostat","weather","settings"];
+const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","weather","settings"];
 // With widgets, the home page takes the place of the row of tabs.
 let tab="pis",before="pis",widgets=false;try{widgets=localStorage.layout=="widgets"}catch{}
 const shows=v=>!$("tab-"+v)?.hidden&&(v!="home"||widgets);
@@ -2432,20 +2733,25 @@ const CARDS={
  starlink(){const d=S.starlink,r=d?.reading;if(!r)return{name:"Starlink",main:"--",lines:[[d?.problem?"The dish can't be reached":"Looking for the dish",d?.problem?"hot":""]]};
   return{name:"Starlink",main:r.online?"Online":"Offline",lv:r.online?0:3,long:true,lines:[...(r.alerts[0]||r.blocked_now?[[r.alerts[0]||"Something is in the way","hot"]]:[]),["\u2193 "+rate(r.down)],["\u2191 "+rate(r.up),"","less"]]}},
  thermostat(){const t=S.thermostat,r=t?.reading,u=myUnit(),say=(x,hot)=>({name:"Thermostat",main:"--",lines:[[x,hot?"hot":""]]});if(!t?.signed)return say("Tap to sign in");if(!r)return t.problem?say("Can't be reached",true):say("Reading it");if(!r.connected)return say("Not connected",true);const deg=c=>mild(c,u);
-  return{name:"Thermostat",main:deg(r.inside)+(r.inside==null?"":u),lines:[...(r.alert?[["It has a message","hot"]]:[]),[{heating:"Heating",cooling:"Cooling",fan:"Fan running",extra:"Extra heat running",idle:r.mode=="off"?"Off":"Idle"}[r.doing]||""],...(r.mode=="off"?[]:[[r.mode=="auto"?"Set to "+deg(r.heat)+" to "+deg(r.cool):"Set to "+deg(r.target),"","less"]])]}}};
+  return{name:"Thermostat",main:deg(r.inside)+(r.inside==null?"":u),lines:[...(r.alert?[["It has a message","hot"]]:[]),[{heating:"Heating",cooling:"Cooling",fan:"Fan running",extra:"Extra heat running",idle:r.mode=="off"?"Off":"Idle"}[r.doing]||""],...(r.mode=="off"?[]:[[r.mode=="auto"?"Set to "+deg(r.heat)+" to "+deg(r.cool):"Set to "+deg(r.target),"","less"]])]}},
+ cameras(){const a=S.arlo,say=(x,hot)=>({name:"Cameras",main:"--",lines:[[x,hot?"hot":""]]});if(!a?.signed)return say("Tap to sign in");if(!a.cameras.length)return a.problem?say("Can't be reached",true):say("Connecting");
+  const pictured=a.cameras.filter(c=>c.picture),low=a.cameras.filter(c=>c.battery!=null&&c.battery<=20&&!c.charging)[0],gone=a.cameras.filter(c=>c.online===false)[0],newest=pictured.reduce((x,c)=>!x||(c.newest||0)>(x.newest||0)?c:x,null),trouble=a.problem?"Can't be reached":gone?gone.name+" not connected":low?low.name+" battery "+low.battery+"%":"";
+  if(!pictured.length)return{name:"Cameras",main:a.cameras.length+(a.cameras.length==1?" camera":" cameras"),long:true,lines:[[trouble||"No pictures yet",trouble?"hot":""]]};
+  return{name:"Cameras",films:pictured.slice(0,pictured.length<4?pictured.length:4).map(c=>({id:c.id,name:c.name,picture:c.picture})),lines:[[trouble||(newest.at?newest.name+", "+hours(newest.at):newest.name),trouble?"hot":""]]}}};
 // The widgets stay in place and only what they say changes, so a tap is never lost.
 function cards(){const list=["weather",...S.tabs].filter(v=>shows(v)&&(v!="weather"||S.weather.place)),box=$("cards");if([...box.children].map(c=>c.dataset.v).join()!=list.join())box.replaceChildren(...list.map(v=>{const b=el("button",{className:"tile card",id:"card-"+v,onclick:()=>grow(v,true)});b.dataset.v=v;return b}));
  box.className="n"+list.length+(list.length%2?" odd":"");
  for(const v of list){const c=CARDS[v](),b=$("card-"+v),key=JSON.stringify([c,S.names?.[v]]);b.classList.toggle("first",v=="pis");if(b.dataset.key==key)continue;b.dataset.key=key;
+  if(c.films){b.replaceChildren(el("span",{className:"films f"+c.films.length},...c.films.map(x=>film(x,"card"))),el("span",{className:"over-film"},el("span",{className:"name",textContent:S.names?.[v]||c.name}),el("span",{className:"lines"},el("span",{className:c.lines[0][1]||"stat",textContent:c.lines[0][0]}))));continue}
   b.replaceChildren(el("span",{},el("span",{className:"name",textContent:S.names?.[v]||c.name||NAMES[v]}),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0]}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))))}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=[];let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
- if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("thermostat").replaceChildren(...heating());$("forecast").replaceChildren(...forecast(u));
- const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink,thermostat:!S.settings.thermostat},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];const order=S.tabs.join(),moved=order!=$("tabs").dataset.order;if(moved){$("tabs").dataset.order=order;$("tabs").append(...S.tabs.map(t=>$("tab-"+t)))}
+ if(!S.system.id||!S.pis.some(p=>p.state?.system.id==S.system.id))kids.push(health(0,"This screen",S.system,u));$("pis").replaceChildren(...kids);$("power").replaceChildren(...power());$("network").replaceChildren(...net());$("starlink").replaceChildren(...dish());$("thermostat").replaceChildren(...heating());$("cameras").replaceChildren(...cameras());$("forecast").replaceChildren(...forecast(u));
+ const hide={power:!S.settings.power,network:!S.settings.network,starlink:!S.settings.starlink,thermostat:!S.settings.thermostat,cameras:!S.settings.cameras},change=Object.keys(hide).filter(v=>$("tab-"+v).hidden!=hide[v]);for(const v of change)$("tab-"+v).hidden=hide[v];const order=S.tabs.join(),moved=order!=$("tabs").dataset.order;if(moved){$("tabs").dataset.order=order;$("tabs").append(...S.tabs.map(t=>$("tab-"+t)))}
  {const n=1+Object.values(hide).filter(h=>!h).length;$("tabs").classList.toggle("four",n>3);$("tabs").classList.toggle("five",n>4);
   // The text of the tabs gets smaller as their names get longer, and goes on two lines when that is not enough.
   const names=S.tabs.filter(t=>!hide[t]).map(t=>nameOf(t)),all=names.join("").length*.585;for(const t of S.tabs)$("tab-"+t).textContent=nameOf(t);$("tabs").style.setProperty("--w",Math.max(all,20));}options(u);crumb();if(widgets)cards();if(change.length||moved||flip)view();
@@ -2475,15 +2781,16 @@ def main():
     load(ECOFLOW_SAVE, ecoflow)
     load(INTERNET_SAVE, internet)
     load(THERMOSTAT_SAVE, thermostat)
-    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, restore_brightness): threading.Thread(target=job, daemon=True).start()
+    load(ARLO_SAVE, arlo)
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON
 remember_version
 
-# The pass for this Pi's own screen, pi-ecoflow and pi-ecobee. Only your account can read it.
+# The pass for this Pi's own screen, pi-ecoflow, pi-ecobee and pi-arlo. Only your account can read it.
 as_owner mkdir -p "$home/.config/pi-library"
 as_owner chmod 700 "$home/.config/pi-library"
 printf '%s' "$token" | as_owner bash -c 'umask 077; cat > "$1"' - "$home/.config/pi-library/screen-token"
@@ -2567,7 +2874,55 @@ def main():
 try: main()
 except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. You are not signed in.")
 PROGRAM
-chmod 755 "$keys" "$ecobee"
+cat > "$arlo" <<'PROGRAM'
+#!/usr/bin/env python3
+# Signs Command center on this Pi in to an Arlo account, for a Pi without a screen.
+# To sign out again:  pi-arlo --sign-out
+import getpass, json, os, sys, time, urllib.error, urllib.request
+
+try:
+    with open(os.path.expanduser("~/.config/pi-library/screen-token")) as f: token = f.read().strip()
+except OSError: sys.exit("Run this from the account that installed Command center, without sudo.")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    request = urllib.request.Request("http://localhost:8081/" + path, None if body is None else json.dumps(body).encode(), {"Cookie": "screen=" + token, "X-Panel": "1"})
+    try:
+        with opener.open(request, timeout=60) as answer: return json.load(answer)["arlo"]
+    except urllib.error.HTTPError as error:
+        try: why = json.load(error)["error"]
+        except (ValueError, KeyError): why = f"Command center answered with error {error.code}. Install it again from the menu."
+        sys.exit(why)
+    except (OSError, ValueError, KeyError): sys.exit("Command center is not answering on this Pi.")
+
+def main():
+    if sys.argv[1:] == ["--sign-out"]:
+        ask("arlo-logout", {})
+        return print("Signed out. This Pi no longer has your Arlo password or pictures.")
+    if sys.argv[1:]: sys.exit("Type pi-arlo to sign in, or pi-arlo --sign-out to sign out.")
+    now = ask("state") or ask("setting", {"name": "cameras", "value": True})  # the tab is off until it is wanted
+    if now["busy"]: sys.exit("A sign-in is already going on. Try again in a minute.")
+    if now["signed"]: sys.exit("Already signed in to Arlo. To sign out, type:  pi-arlo --sign-out")
+    print("Sign in with a second Arlo account that you shared your cameras with.\nThe password is saved in a private file on this Pi, because Arlo has no other way to stay signed in.\nNothing shows while you type it.")
+    email = input("Email: ").strip()
+    password = getpass.getpass("Password: ")
+    print("Signing in...")
+    ask("arlo-login", {"email": email, "password": password})
+    del password
+    ends = time.monotonic() + 300
+    while True:
+        now = ask("state")
+        if not now: sys.exit("The Cameras tab was switched off.")
+        if not now["busy"]: break
+        if time.monotonic() > ends: sys.exit("This is taking too long. Look at the Cameras tab in a few minutes.")
+        time.sleep(1)
+    if not now["signed"]: sys.exit("Not signed in. " + (now["note"] or "Try again") + ".")
+    print("Signed in. On the Cameras tab: " + ", ".join(c["name"] for c in now["cameras"]) + ".\nTo sign out later, type:  pi-arlo --sign-out")
+
+try: main()
+except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. You are not signed in.")
+PROGRAM
+chmod 755 "$keys" "$ecobee" "$arlo"
 
 screen=no
 if command -v labwc >/dev/null; then
@@ -2613,5 +2968,5 @@ if [ "$screen" = yes ]; then
 else
   printf '\nThis Pi has no desktop that can show it full screen, so use it from a web browser.\n'
 fi
-printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\nTo add an ecobee thermostat, type:         pi-ecobee\n'
+printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\nTo add an ecobee thermostat, type:         pi-ecobee\nTo add Arlo cameras, type:                pi-arlo\n'
 # End of command-center
