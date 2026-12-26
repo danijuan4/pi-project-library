@@ -782,7 +782,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.24"  # goes up with every release of this project
+VERSION = "1.25"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2110,7 +2110,7 @@ def arlo_enter(email, password, device):
     got = arlo_json(status, answer); meta, data = got.get("meta"), got.get("data")
     if not isinstance(meta, dict): raise HeatError("odd")
     if status == 429 or "too many" in str(meta.get("message")).lower(): raise HeatError("blocked")
-    if meta.get("code") == 401: raise HeatError("password")
+    if meta.get("code") == 401 or meta.get("error") == 9015: raise HeatError("password")
     if meta.get("code") != 200 or not isinstance(data, dict) or not data.get("token") or not data.get("userId"): raise HeatError("odd")
     # Arlo switched its verification codes off for everyone in October 2026, and then says so here.
     if not data.get("authCompleted") and str(data.get("MFA_State") or "").upper() not in ("DISABLED", "NONE"): raise HeatError("mfa")
