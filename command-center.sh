@@ -782,7 +782,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.25"  # goes up with every release of this project
+VERSION = "1.26"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1086,7 +1086,7 @@ def serve(page, state, actions, only_here=()):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center"
-import email.utils, http.client, math, secrets, struct, urllib.error, urllib.parse, urllib.request, uuid
+import email.utils, http.client, http.cookiejar, math, secrets, struct, urllib.error, urllib.parse, urllib.request, uuid
 
 SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "center.json")
 lock = threading.RLock()
@@ -2079,18 +2079,22 @@ def thermostat_state():
 ARLO_SIGN, ARLO_API = "https://ocapi-app.arlo.com", "https://myapi.arlo.com"
 ARLO_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "arlo.json")
 ARLO_QUIET, ARLO_LIST, ARLO_HUB, ARLO_SLOW = 300, 1800, 1500, 60  # seconds: a silent line, the list of cameras, a word to the base station, a picture
+ARLO_LATE, ARLO_AGAIN = 600, 60  # seconds: how long a code is asked for, and before another one
+ARLO_WAYS = {"EMAIL": "email", "SMS": "text", "PUSH": "app"}
 ARLO_BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-arlo = {}  # {"email", "password", "device": a made-up name for this Pi}; none of it goes to the page
+arlo = {}  # {"email", "password", "device": a made-up name for this Pi, "trust": cookies by which Arlo knows it}; none of it goes to the page
+arlo_login = {}  # a sign-in that waits for its code, only in memory
 arlo_pass = {"token": None, "user": None, "until": 0}  # the short sign-in, only in memory
 arlo_turn = threading.RLock()  # one sign-in at a time
 arlo_wake = threading.Event()
-arlo_seen = {"cameras": [], "listed": -1e9, "live": False, "problem": None, "busy": None, "note": None, "stream": None}
+arlo_seen = {"cameras": [], "listed": -1e9, "live": False, "problem": None, "busy": None, "note": None, "stream": None, "asks": False}
 arlo_info = {}  # camera -> what its base station last said, and the picture that was asked for
 arlo_pictures = {}  # camera -> {"data", "at"}, only in memory
 arlo_opener = {"now": None}
 ARLO_WORDS = {
     "away": "Arlo's service can't be reached. Check the internet connection", "odd": "Arlo gave an answer this version doesn't understand. Its service may have changed", "refused": "Arlo did not accept that",
-    "password": "Arlo did not accept that email and password", "blocked": "Arlo is refusing sign-ins right now. It is tried again later", "mfa": "Arlo wants a verification code for this account, which can't be entered here yet",
+    "password": "Arlo did not accept that email and password", "blocked": "Arlo is refusing sign-ins right now. It is tried again later", "mfa": "Arlo wants a new verification code",
+    "code": "Arlo did not accept that code. Try again", "late": "That code is too old. Get a new one", "waiting": "Arlo has not seen your approval yet. Approve it in the Arlo app first", "denied": "The sign-in was declined in the Arlo app", "no-way": "Arlo wants a code, but this account has no email address or phone to send it to", "no-code": "Arlo wants a code, but did not send one. Wait a while, then try again",
     "signed-out": "Arlo ended the sign-in. Signing in again", "elsewhere": "This Arlo account was signed in somewhere else. Use a second account here. It is tried again later", "none": "This Arlo account has no cameras. Share them with it in the Arlo app",
     "standby": "Arlo takes no pictures while its mode is Standby", "gone": "Arlo can't find that camera right now", "slow": "No picture came. The camera may be busy or out of reach"}
 arlo_on = lambda: bool(setting("cameras") and arlo.get("password"))
@@ -2101,22 +2105,66 @@ def arlo_json(status, answer):
     if isinstance(got, dict): return got
     raise HeatError("blocked" if status in (403, 429) else "away" if status >= 500 else "odd")  # a page from its gatekeeper
 
-def arlo_enter(email, password, device):
-    """Signs in and checks that the sign-in works."""
-    arlo_opener["now"] = urllib.request.build_opener(NoFollow, urllib.request.HTTPCookieProcessor())
-    status, _, answer = heat_ask(arlo_opener["now"], ARLO_SIGN + "/api/auth", json.dumps({"email": email, "password": base64.b64encode(password.encode()).decode(), "language": "en", "EnvSource": "prod"}).encode(), {
-        "Content-Type": "application/json; charset=UTF-8", "Accept": "application/json, text/plain, */*", "Source": "arloCamWeb", "Auth-Version": "2", "X-User-Device-Id": device, "X-User-Device-Type": "BROWSER",
-        "X-User-Device-Automation-Name": "QlJPV1NFUg==", "X-Service-Version": "v3", "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": ARLO_BROWSER})
+def arlo_jar(saved):
+    """Cookies for one sign-in, with the ones by which Arlo knows this Pi again."""
+    jar = http.cookiejar.CookieJar()
+    for c in saved or []: jar.set_cookie(http.cookiejar.Cookie(0, c["name"], c["value"], None, False, c["domain"], c["wide"], c["wide"], c["path"], True, c["secure"], c["ends"], False, None, None, {}))
+    return jar
+
+def arlo_trust(login):
+    """What Arlo gave this Pi so that it doesn't ask for a code each time."""
+    return [{"name": c.name, "value": c.value, "domain": c.domain, "wide": c.domain_specified, "path": c.path, "secure": c.secure, "ends": c.expires} for c in login["jar"] if c.name.startswith("browser_trust_")]
+
+def arlo_sign(login, path, body=None):
+    """(it worked, the error number, what Arlo said) from one step of signing in"""
+    status, _, answer = heat_ask(login["opener"], ARLO_SIGN + path, None if body is None else json.dumps(body).encode(), {
+        "Content-Type": "application/json; charset=UTF-8", "Accept": "application/json, text/plain, */*", "Source": "arloCamWeb", "Auth-Version": "2", "X-User-Device-Id": login["device"], "X-User-Device-Type": "BROWSER",
+        "X-User-Device-Automation-Name": "QlJPV1NFUg==", "X-Service-Version": "v3", "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": ARLO_BROWSER,
+        **({"Authorization": base64.b64encode(login["token"].encode()).decode()} if login["token"] else {})})
     got = arlo_json(status, answer); meta, data = got.get("meta"), got.get("data")
     if not isinstance(meta, dict): raise HeatError("odd")
-    if status == 429 or "too many" in str(meta.get("message")).lower(): raise HeatError("blocked")
-    if meta.get("code") == 401 or meta.get("error") == 9015: raise HeatError("password")
-    if meta.get("code") != 200 or not isinstance(data, dict) or not data.get("token") or not data.get("userId"): raise HeatError("odd")
-    # Arlo switched its verification codes off for everyone in October 2026, and then says so here.
-    if not data.get("authCompleted") and str(data.get("MFA_State") or "").upper() not in ("DISABLED", "NONE"): raise HeatError("mfa")
-    ends = data.get("expiresIn")
-    arlo_pass.update(token=str(data["token"]), user=str(data["userId"]), until=ends - 600 if type(ends) in (int, float) and ends > time.time() + 900 else time.time() + 3600)
-    arlo_call("/hmsweb/users/session/v3")
+    said = str(meta.get("message")).lower()
+    if status == 429 or "too many" in said: raise HeatError("blocked")
+    if "disabled" in said: return False, 9306, {}
+    return meta.get("code") == 200, 9238 if "maximum permitted" in said else meta.get("error") or meta.get("code"), data if isinstance(data, dict) else {}
+
+def arlo_accept(login, data):
+    """Takes over the sign-in that Arlo just gave."""
+    inner = data["accessToken"] if isinstance(data.get("accessToken"), dict) else data
+    token, ends = inner.get("token"), inner.get("expiresIn") or data.get("expiresIn")
+    if not token: raise HeatError("odd")
+    login["token"] = str(token); arlo_opener["now"] = login["opener"]
+    arlo_pass.update(token=login["token"], user=login["user"], until=ends - 600 if type(ends) in (int, float) and ends > time.time() + 900 else time.time() + 3600)
+
+def arlo_enter(email, password, device, trust=None):
+    """Signs in. Without a code this only works while Arlo knows this Pi, or asks nobody for codes."""
+    jar = arlo_jar(trust); login = {"email": email, "password": password, "device": device, "jar": jar, "token": None, "opener": urllib.request.build_opener(NoFollow, urllib.request.HTTPCookieProcessor(jar))}
+    fine, error, data = arlo_sign(login, "/api/auth", {"email": email, "password": base64.b64encode(password.encode()).decode(), "language": "en", "EnvSource": "prod"})
+    if error in (401, 9015): raise HeatError("password")
+    if not fine or not data.get("token") or not data.get("userId"): raise HeatError("odd")
+    login.update(token=str(data["token"]), user=str(data["userId"]))
+    # Arlo switched its codes off for everyone in October 2026 and says so here, but some accounts are asked again since.
+    if not data.get("authCompleted") and str(data.get("MFA_State") or "").upper() not in ("DISABLED", "NONE"):
+        fine, error, known = arlo_sign(login, "/api/getFactorId", {"factorType": "BROWSER", "factorData": "", "userId": login["user"]})
+        if fine and known.get("factorId"):
+            fine, error, data = arlo_sign(login, "/api/startAuth", {"factorId": known["factorId"], "factorType": "BROWSER", "userId": login["user"]})
+            if not fine or not data.get("authCompleted"): raise ArloAsks(login)
+        elif error != 9306: raise ArloAsks(login)
+    arlo_accept(login, data)
+    return login
+
+class ArloAsks(HeatError):
+    """Arlo wants a code first. It has not sent one yet."""
+    def __init__(self, login): super().__init__("mfa"); self.login = login
+
+def arlo_send_code(login):
+    """Has Arlo send a code, by email or text message if the account has either, and otherwise ask in its app."""
+    ways = [w for w in arlo_sign(login, "/api/getFactors?data=" + str(int(time.time())))[2].get("items") or [] if isinstance(w, dict) and w.get("factorId") and str(w.get("factorType")).upper() in ARLO_WAYS]
+    if not ways: raise HeatError("no-way")
+    way = min(ways, key=lambda w: (str(w["factorType"]).upper() == "PUSH", str(w.get("factorRole")).upper() != "PRIMARY")); kind = ARLO_WAYS[str(way["factorType"]).upper()]
+    fine, _, data = arlo_sign(login, "/api/startAuth", {"factorId": way["factorId"], "factorType": "" if kind == "app" else "BROWSER", "userId": login["user"]})
+    if not fine or not data.get("factorAuthCode"): raise HeatError("no-code")
+    with lock: arlo_login.clear(); arlo_login.update(login, kind=kind, factor=data["factorAuthCode"], sent=time.monotonic())
 
 def arlo_headers(cloud=""):
     return {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json", "Authorization": arlo_pass["token"] or "", "Auth-Version": "2", "xCloudId": cloud,
@@ -2257,7 +2305,7 @@ def arlo_hang_up():
 
 def arlo_forget(note=None):
     with lock:
-        arlo.clear(); arlo_info.clear(); arlo_pictures.clear(); arlo_pass.update(token=None, user=None, until=0); arlo_seen.update(cameras=[], listed=-1e9, problem=None, note=note)
+        arlo.clear(); arlo_login.clear(); arlo_info.clear(); arlo_pictures.clear(); arlo_pass.update(token=None, user=None, until=0); arlo_seen.update(cameras=[], listed=-1e9, problem=None, note=note, asks=False)
         try: os.unlink(ARLO_SAVE)
         except FileNotFoundError: pass
     arlo_hang_up()
@@ -2265,44 +2313,84 @@ def arlo_forget(note=None):
 def watch_arlo():
     fails = 0
     while True:
-        arlo_wake.clear()
-        if not arlo_on(): arlo_wake.wait(3600); time.sleep(.2); continue
+        arlo_wake.clear(); kind = None
+        if not arlo_on() or arlo_seen["asks"]: arlo_wake.wait(3600); time.sleep(.2); continue
         began = time.monotonic()
         try:
             with arlo_turn:
-                if not arlo_on(): continue
-                if time.time() >= arlo_pass["until"]: arlo_enter(arlo["email"], arlo["password"], arlo["device"])
+                if not arlo_on() or arlo_seen["asks"]: continue
+                if time.time() >= arlo_pass["until"]:
+                    login = arlo_enter(arlo["email"], arlo["password"], arlo["device"], arlo.get("trust")); trust = arlo_trust(login)
+                    with lock:
+                        if trust and trust != arlo.get("trust"): arlo["trust"] = trust; save(ARLO_SAVE, arlo)
+                    arlo_call("/hmsweb/users/session/v3")
                 if time.monotonic() - arlo_seen["listed"] > ARLO_LIST: arlo_list()
             fails = 0 if arlo_listen() or time.monotonic() - began > 20 else fails + 1
         except Exception as error:  # nothing about it goes to the log, because it may hold an address or the password
             kind = error.kind if isinstance(error, HeatError) else "odd"
             if kind == "password": arlo_forget("Arlo no longer accepts the saved password, so it was deleted here. Sign in again")
-            elif arlo_on(): arlo_seen["problem"] = ARLO_WORDS[kind]
+            elif arlo_on(): arlo_seen.update(problem=ARLO_WORDS[kind], asks=kind == "mfa")  # a code is only sent when somebody is there to type it
             fails = 1 if time.monotonic() - began > 900 else fails + 1
-        if fails and arlo_on(): arlo_wake.wait((5, 60, 300, 900, 3600)[min(fails, 5) - 1])  # guessing often would only get this Pi blocked
+        if fails and arlo_on() and arlo_wake.wait(300 if kind == "none" else (5, 60, 300, 900, 3600)[min(fails, 5) - 1]): fails = 0  # guessing often would only get this Pi blocked
+
+def arlo_job(busy, work):
+    """Signing in takes a while, so it runs on its own and the page shows how it goes."""
+    with lock:
+        if arlo_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
+        arlo_seen.update(busy=busy, note=None)
+    def run():
+        note = None
+        try:
+            with arlo_turn:
+                try: login = work()
+                except ArloAsks as asks: arlo_send_code(asks.login); login = None
+                if login:
+                    # Saved first, so that a code is not wasted when what comes next fails.
+                    with lock: arlo_login.clear(); arlo.update(email=login["email"], password=login["password"], device=login["device"], trust=arlo_trust(login)); save(ARLO_SAVE, arlo); arlo_seen.update(asks=False, problem=None)
+                    try: arlo_call("/hmsweb/users/session/v3"); arlo_list()
+                    except HeatError as error: arlo_seen["problem"] = ARLO_WORDS[error.kind]
+        except Exception as error:
+            kind = error.kind if isinstance(error, HeatError) else "odd"; note = ARLO_WORDS[kind].replace(". It is tried again later", ". Wait a while, then try again")
+            if kind not in ("code", "waiting", "away"): arlo_login.clear()
+            if kind == "password" or not arlo and not arlo_login: arlo_forget()
+        with lock: arlo_seen.update(busy=None, note=note)
+        arlo_wake.set()
+    threading.Thread(target=run, daemon=True).start()
 
 def login_arlo(q):
     email, password = q.get("email"), q.get("password")
     if type(email) is not str or not re.fullmatch(r"[^\s@]+@[^\s@]+", email) or len(email) > 200: raise Bad("That is not an email address.")
     if type(password) is not str or not 0 < len(password) <= 200: raise Bad("Type your Arlo password.")
-    with lock:
-        if arlo: raise Bad("An Arlo account is already signed in.")
-        if arlo_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
-        arlo_seen.update(busy="Signing in", note=None)
-    def run():
-        note, device = None, str(uuid.uuid4())
-        try:
-            with arlo_turn:
-                arlo_enter(email, password, device); arlo_list()
-                with lock: arlo.update(email=email, password=password, device=device); save(ARLO_SAVE, arlo)
-        except Exception as error:
-            note = ARLO_WORDS[error.kind if isinstance(error, HeatError) else "odd"].replace(". It is tried again later", ". Wait a while, then try again"); arlo_forget()
-        with lock: arlo_seen.update(busy=None, note=note)
-        arlo_wake.set()
-    threading.Thread(target=run, daemon=True).start()
+    if arlo: raise Bad("An Arlo account is already signed in.")
+    def work(): arlo_login.clear(); return arlo_enter(email, password, str(uuid.uuid4()))
+    arlo_job("Signing in", work)
+
+def resend_arlo(q):
+    """Signs in again with what is known here, so that Arlo sends a new code. Only ever on a tap."""
+    with lock: login = dict(arlo_login or arlo)
+    if not login: raise Bad("Sign in to Arlo first.")
+    if not arlo_login and not arlo_seen["asks"]: raise Bad("Arlo is not asking for a code.")
+    if time.monotonic() - login.get("sent", -1e9) < ARLO_AGAIN: raise Bad("Arlo sent one a moment ago. Wait a minute, then try again.")
+    arlo_job("Asking Arlo for a code", lambda: arlo_enter(login["email"], login["password"], login["device"], login.get("trust")))
+
+def code_arlo(q):
+    with lock: login = dict(arlo_login)
+    if not login or time.monotonic() - login["sent"] > ARLO_LATE: arlo_login.clear(); raise Bad(ARLO_WORDS["late"] + ".")
+    code = q.get("code")
+    if login["kind"] != "app" and (type(code) is not str or not re.fullmatch(r"\d{6}", code, re.A)): raise Bad("The code has six digits.")
+    def work():
+        fine, error, data = arlo_sign(login, "/api/finishAuth", {"factorAuthCode": login["factor"], "isBrowserTrusted": True, **({} if login["kind"] == "app" else {"otp": code})})
+        if not fine or not data.get("authCompleted"): raise HeatError({9238: "late", 9239: "denied"}.get(error) or ("waiting" if login["kind"] == "app" else "code"))
+        arlo_accept(login, data)
+        if data.get("browserAuthCode"):
+            try: arlo_sign(login, "/api/startPairingFactor", {"factorType": "BROWSER", "factorData": "", "factorAuthCode": data["browserAuthCode"]})
+            except HeatError: pass  # signed in all the same, but Arlo asks for a code again next time
+        return login
+    arlo_job("Checking with Arlo", work)
 
 def logout_arlo(q):
     """Deletes the password, the sign-in and every picture here, and ends the sign-in at Arlo."""
+    if arlo_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
     headers, opener = arlo_headers(), arlo_opener["now"]
     signed = arlo_pass["token"]; arlo_forget()
     if signed:
@@ -2339,7 +2427,9 @@ def arlo_state():
         return {"id": c["id"], "name": c["name"], "battery": info.get("battery"), "charging": bool(info.get("charging")), "online": info.get("online"), "off": bool(info.get("off")), "taking": "asked" in info,
                 "note": ARLO_WORDS[info["note"]] if info.get("note") else None, "picture": picture and picture["key"], "newest": picture["at"] if picture else None,
                 "at": at and ("" if at[:3] == time.localtime()[:3] else time.strftime("%B ", at) + str(at.tm_mday) + ", ") + time.strftime("%H:%M", at)}
-    with lock: return {"signed": bool(arlo) and not arlo_seen["busy"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_seen["cameras"]]}
+    with lock:
+        if arlo_login and not arlo_seen["busy"] and time.monotonic() - arlo_login["sent"] > ARLO_LATE: arlo_login.clear(); arlo_seen["note"] = ARLO_WORDS["late"]
+        return {"signed": bool(arlo) and not arlo_seen["busy"], "code": arlo_login.get("kind") if not arlo_seen["busy"] else None, "asks": arlo_seen["asks"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_seen["cameras"]]}
 
 class Pictures(Handler):
     """The page's usual server, with the camera pictures behind the same sign-in."""
@@ -2654,11 +2744,15 @@ function film(c,where){const f=films[c.id]??={key:null,spots:{},image:null},v=f.
  function show(x,i){x.width=i.width;x.height=i.height;x.getContext("2d").drawImage(i,0,0);x.dataset.drawn=1}
  if(f.image&&!v.dataset.drawn)show(v,f.image);return v}
 function cameras(){const a=S.arlo;if(!a){zoomed=null;return[]}const note=(x,hot)=>el("span",{className:hot?"hot":"stat",textContent:x}),line=x=>el("p",{style:"margin:8px 4px;max-width:700px",textContent:x}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Arlo"}),...k),said=a.busy?[note(a.busy+"...")]:a.note?[note(a.note,true)]:[];
- if(!a.signed){if(!kiosk)return[head(...said),line("Sign in on "+here()+" itself, not in this browser. On its own screen, use this tab. Without a screen, open a terminal or connect with SSH, then type:"),el("p",{style:"margin:8px 4px"},el("code",{style:"font-size:24px;font-weight:700",textContent:"pi-arlo"})),line("Use a second Arlo account that you shared your cameras with.")];
+ const ssh=()=>el("p",{style:"margin:8px 4px"},el("code",{style:"font-size:24px;font-weight:700",textContent:"pi-arlo"})),acts=(...k)=>el("div",{className:"acts",style:"margin:14px 4px"},...k),btn=(x,f)=>el("button",{className:"btn",textContent:x,onclick:f});
+ if(a.code&&kiosk){const app=a.code=="app",where=a.code=="text"?"text message":"email";
+  return[head(...said),line(app?"Arlo asked for your approval in its app. Approve it there, then tap Continue.":a.code=="text"?"Arlo sent a text message with a code.":"Arlo sent an email with a code, to the address of this Arlo account."),line("It asks for this now and then, to be sure it's you."),acts(app?btn("Continue",()=>call("arlo-code",{})):btn("Enter Code",()=>showPad({size:6,name:"Verification code",say:"The six digits from Arlo's "+where,yes:"Continue",wait:"Checking",done:v=>call("arlo-code",{code:v})})),btn(app?"Ask Again":"Send A New Code",()=>call("arlo-resend",{})),btn("Start Over",()=>call("arlo-logout",{})))]}
+ if(!a.signed){if(!kiosk)return[head(...said),line("Sign in on "+here()+" itself, not in this browser. On its own screen, use this tab. Without a screen, open a terminal or connect with SSH, then type:"),ssh(),line("Use a second Arlo account that you shared your cameras with.")];
   if(a.busy)return[head(...said),line("This can take up to a minute.")];
   return[head(...said),line("Use a second Arlo account that you shared your cameras with. Your main one could get signed out of the Arlo app."),line("Arlo has no other way to stay signed in, so "+here()+" saves the password in a private file. Signing out deletes it."),el("div",{className:"acts",style:"margin:14px 4px"},el("button",{className:"btn",textContent:"Sign In To Arlo",onclick:()=>openBoard({title:"Email for your second Arlo account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"Arlo password for "+email,secret:true,yes:"Sign In",ok:v=>v.length>0,done:v=>call("arlo-login",{email,password:v})});return true}})}))]}
+ const ask=!a.asks?[]:kiosk?[acts(btn("Get A New Code",()=>call("arlo-resend",{})))]:[line("On "+here()+"'s own screen, use this tab to enter one. Without a screen, open a terminal or connect with SSH, then type:"),ssh()];
  const one=a.cameras.find(c=>c.id==zoomed),list=one?[one]:a.cameras;if(!one)zoomed=null;
- return[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting")),el("div",{className:"grid cams"+(one||list.length==1?" one":"")},...list.map(c=>{const low=c.battery!=null&&c.battery<=20&&!c.charging,look=el("button",{className:"look",onclick:()=>{zoomed=one?null:c.id;delete fitted["view-cameras"];shown="";draw();first();fit()}},film(c,"page"),...(c.picture?[]:[el("span",{className:"stat",textContent:"No picture yet"})]));look.setAttribute("aria-label",(one?"Show all cameras":"Show "+c.name+" larger"));
+ return[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting")),...ask,el("div",{className:"grid cams"+(one||list.length==1?" one":"")},...list.map(c=>{const low=c.battery!=null&&c.battery<=20&&!c.charging,look=el("button",{className:"look",onclick:()=>{zoomed=one?null:c.id;delete fitted["view-cameras"];shown="";draw();first();fit()}},film(c,"page"),...(c.picture?[]:[el("span",{className:"stat",textContent:"No picture yet"})]));look.setAttribute("aria-label",(one?"Show all cameras":"Show "+c.name+" larger"));
   const take=el("button",{className:"btn",textContent:c.taking?"Taking...":"New Picture",disabled:c.taking||!a.live||c.off||c.online===false,onclick:()=>call("arlo-picture",{id:c.id})});take.setAttribute("aria-label",take.textContent+", "+c.name);
   return el("div",{className:"tile cam"},look,el("div",{className:"under"},el("div",{},el("b",{textContent:c.name}),el("span",{className:c.note||c.off||c.online===false?"hot":"stat",textContent:c.off?"Switched off in the Arlo app":c.online===false?"Not connected":c.note||(c.at?hours(c.at):"")}),c.battery==null?"":el("span",{className:low?"hot":"stat",textContent:"Battery "+c.battery+"%"+(c.charging?", charging":low?", low":"")})),take))}))]}
 async function flushAim(){const a=aim;if(!a)return;clearTimeout(a.timer);await call("thermostat",{what:a.what,value:a.value});if(aim===a){aim=null;shown="";draw();fit()}}
@@ -2784,7 +2878,7 @@ def main():
     load(ARLO_SAVE, arlo)
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON
@@ -2895,6 +2989,16 @@ def ask(path, body=None):
         sys.exit(why)
     except (OSError, ValueError, KeyError): sys.exit("Command center is not answering on this Pi.")
 
+def finished():
+    """Signing in runs on its own, so this waits until it is done."""
+    ends = time.monotonic() + 300
+    while time.monotonic() < ends:
+        now = ask("state")
+        if not now: sys.exit("The Cameras tab was switched off.")
+        if not now["busy"]: return now
+        time.sleep(1)
+    sys.exit("This is taking too long. Look at the Cameras tab in a few minutes.")
+
 def main():
     if sys.argv[1:] == ["--sign-out"]:
         ask("arlo-logout", {})
@@ -2902,22 +3006,31 @@ def main():
     if sys.argv[1:]: sys.exit("Type pi-arlo to sign in, or pi-arlo --sign-out to sign out.")
     now = ask("state") or ask("setting", {"name": "cameras", "value": True})  # the tab is off until it is wanted
     if now["busy"]: sys.exit("A sign-in is already going on. Try again in a minute.")
-    if now["signed"]: sys.exit("Already signed in to Arlo. To sign out, type:  pi-arlo --sign-out")
-    print("Sign in with a second Arlo account that you shared your cameras with.\nThe password is saved in a private file on this Pi, because Arlo has no other way to stay signed in.\nNothing shows while you type it.")
-    email = input("Email: ").strip()
-    password = getpass.getpass("Password: ")
-    print("Signing in...")
-    ask("arlo-login", {"email": email, "password": password})
-    del password
-    ends = time.monotonic() + 300
-    while True:
-        now = ask("state")
-        if not now: sys.exit("The Cameras tab was switched off.")
-        if not now["busy"]: break
-        if time.monotonic() > ends: sys.exit("This is taking too long. Look at the Cameras tab in a few minutes.")
-        time.sleep(1)
-    if not now["signed"]: sys.exit("Not signed in. " + (now["note"] or "Try again") + ".")
-    print("Signed in. On the Cameras tab: " + ", ".join(c["name"] for c in now["cameras"]) + ".\nTo sign out later, type:  pi-arlo --sign-out")
+    if now["signed"] and not now["asks"]: sys.exit("Already signed in to Arlo. To sign out, type:  pi-arlo --sign-out")
+    if now["code"]: pass  # stopped before the code was typed, so go on from there
+    elif now["signed"]:
+        print("Arlo wants a new verification code for the account on this Pi.\nAsking for one...")
+        ask("arlo-resend", {}); now = finished()
+    else:
+        print("Sign in with a second Arlo account that you shared your cameras with.\nThe password is saved in a private file on this Pi, because Arlo has no other way to stay signed in.\nNothing shows while you type it.")
+        email = input("Email: ").strip()
+        password = getpass.getpass("Password: ")
+        print("Signing in...")
+        ask("arlo-login", {"email": email, "password": password})
+        del password
+        now = finished()
+    while now["code"]:
+        if now["note"]: print(now["note"] + ".")
+        if now["code"] == "app":
+            input("Approve the sign-in in the Arlo app, then press Enter here: "); code = None
+        else:
+            code = input("Arlo sent a code by " + ("text message" if now["code"] == "text" else "email") + ". Type it here, or type new for another one: ").replace(" ", "").lower()
+        if code == "new": print("Asking for one..."); ask("arlo-resend", {})
+        elif code is None or len(code) == 6 and code.isascii() and code.isdigit(): print("Checking..."); ask("arlo-code", {"code": code})
+        else: print("The code has six digits."); continue
+        now = finished()
+    if not now["signed"] or now["asks"]: sys.exit("Not signed in. " + (now["note"] or now["problem"] or "Try again") + ".")
+    print("Signed in. " + ("On the Cameras tab: " + ", ".join(c["name"] for c in now["cameras"]) if now["cameras"] else now["problem"] or "Your cameras show on the Cameras tab in a moment") + ".\nTo sign out later, type:  pi-arlo --sign-out")
 
 try: main()
 except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. You are not signed in.")
