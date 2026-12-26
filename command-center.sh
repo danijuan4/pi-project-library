@@ -781,7 +781,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.21"  # goes up with every release of this project
+VERSION = "1.22"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2085,7 +2085,7 @@ def state():
     with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
-PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center</title><style>
+PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
 :root{color-scheme:dark;--bg:#1a0a11;--tile:#331621;--ink:#fff1f5;--soft:#d8a9b8;--red:#ff6f93;--off:#6b3a4b;--good:#6fdc9d;--head:#a80f38;--tab:#7d0a29;--act:#e02a5c}
 [data-theme=blue]{--bg:#08111f;--tile:#14263f;--ink:#eef5ff;--soft:#a3bbd9;--off:#30507a;--head:#134a9c;--tab:#0c3270;--act:#2468d6}
 [data-theme=green]{--bg:#08160e;--tile:#143022;--ink:#effaf3;--soft:#a2c7b1;--off:#315c45;--head:#0d6238;--tab:#084426;--act:#147a48}
@@ -2097,9 +2097,9 @@ PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name
 [data-theme=aurora]{--bg:#040d14;--tile:#10242c;--ink:#effcf7;--soft:#a3c9c1;--off:#2a5158;--head:#123b4a;--tab:#0b2733;--act:#7046d0}
 [data-theme=ocean]{--bg:#03151d;--tile:#0c2c39;--ink:#ecfbff;--soft:#9cc6d3;--off:#1d5263;--head:#075a70;--tab:#043d4d;--act:#0a7489}
 [data-theme=campfire]{--bg:#120903;--tile:#2c190e;--ink:#fff3e6;--soft:#d3ae90;--off:#5d3b25;--head:#7a2a08;--tab:#521a03;--act:#b3420b}
-[data-theme=aurora] header{background:linear-gradient(100deg,#0d4a48,#1d3a63 60%,#43286f)}[data-theme=ocean] #sky{background:linear-gradient(#0a4256,#03151d 70%)}[data-theme=campfire] #sky{background:radial-gradient(ellipse 75% 55% at 50% 108%,#8a3208,#3d1706 55%,#120903)}
+[data-theme=aurora] header{background-image:linear-gradient(100deg,#0d4a48,#1d3a63 60%,#43286f)}[data-theme=ocean] #sky{background:linear-gradient(#0a4256,#03151d 70%)}[data-theme=campfire] #sky{background:radial-gradient(ellipse 75% 55% at 50% 108%,#8a3208,#3d1706 55%,#120903)}
 [data-theme=matrix] :is(.tile,.btn){box-shadow:inset 0 0 0 1px #1d6b38}[data-theme=matrix] :is(body,button,input){font-family:ui-monospace,"DejaVu Sans Mono",monospace;letter-spacing:-.03em}[data-theme=matrix] #tabs button{letter-spacing:-.08em}@media(min-width:701px){[data-theme=matrix].fit #tabs.four button{font-size:min(16px,calc((100vw - 120px)/46))}[data-theme=matrix].fit #tabs.five button{font-size:min(16px,calc((100vw - 90px)/54))}}
-[data-theme=space] header{background:linear-gradient(100deg,#171352,#3a1c63 60%,#123a66)}#sky{position:fixed;inset:0;z-index:-1;pointer-events:none}
+[data-theme=space] header{background-image:linear-gradient(100deg,#171352,#3a1c63 60%,#123a66)}#sky{position:fixed;inset:0;z-index:-1;pointer-events:none}
 *{box-sizing:border-box;min-width:0}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.35 system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 header{background:var(--head);padding:10px 18px;display:flex;align-items:center;gap:18px;position:sticky;top:0;z-index:1}#time{font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}#date{flex:1}#host{font-size:12px;line-height:1;opacity:.72;max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-bottom:2px}#host:empty{display:none}
 main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}.lv{font-weight:700;color:#6fdc97}.lv1{color:#ffd166}.lv2{color:#ff9d4d}.lv3{color:#ff7b7b}
@@ -2138,7 +2138,11 @@ button.card{container-type:size;min-height:0;padding:0;overflow:hidden;position:
 .card .bar{height:min(10px,6cqh);border-radius:5px;background:var(--off);flex:none}.card .bar>i{display:block;height:100%;border-radius:5px;background:var(--good)}.card .bar.lv1>i{background:#ffd166}.card .bar.lv3>i{background:#ff7b7b}
 @container (max-height:125px){.card .lines>.less{display:none}}
 #grow{position:fixed;z-index:3;background:var(--tile);border-radius:14px;transform-origin:0 0;pointer-events:none;will-change:transform,opacity}
-</style></head><body><canvas id="sky" hidden></canvas><header><div><div id="host"></div><div id="time"></div></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">Home</button><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button></div></header><main><p id="msg" role="status"></p>
+</style><script>
+// The last theme goes on before anything shows, because Safari picks the color of its own bar from the top of the page as it opens.
+const wear=t=>{document.documentElement.dataset.theme=t;document.querySelector("meta[name=theme-color]").content=getComputedStyle(document.documentElement).getPropertyValue("--head").trim()};
+let opened="red";try{opened=localStorage.theme||"red"}catch{}wear(opened);
+</script></head><body><canvas id="sky" hidden></canvas><header><div><div id="host"></div><div id="time"></div></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">Home</button><button class="btn" id="settings">Settings</button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-home" class="view" role="region" aria-label="Home" hidden><div id="cards"></div></div>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
@@ -2193,11 +2197,13 @@ const SKIES={
   const step=()=>{for(const e of all)c.clearRect(e.px-4,e.py-4,8,8);all.forEach((e,i)=>{e.y-=e.up;e.at+=.2;let left=e.life-(1-e.y/h);if(left<=0){all[i]=e=fresh();left=e.life}e.px=e.x+=Math.sin(e.at)*1.1;e.py=e.y;c.fillStyle=`rgba(255,${any()<.3?205:130+Math.round(any()*40)},60,${Math.min(.9,left*1.6)*(.6+any()*.4)})`;c.beginPath();c.arc(e.px,e.py,e.r,0,7);c.fill()})};for(let i=0;i<60;i++)step();return[step,120]}};
 let sky={key:"",timer:0};
 function paint(){const{theme,motion}=S.settings,still=!motion||S.screen?.asleep||document.hidden||matchMedia("(prefers-reduced-motion:reduce)").matches,key=[theme,still,innerWidth,innerHeight].join();if(key==sky.key)return;
- const same=sky.key.split(",")[0]==theme&&sky.key.endsWith([innerWidth,innerHeight].join());sky.key=key;clearInterval(sky.timer);document.documentElement.dataset.theme=theme;try{localStorage.theme=theme}catch{}
+ const same=sky.key.split(",")[0]==theme&&sky.key.endsWith([innerWidth,innerHeight].join());sky.key=key;clearInterval(sky.timer);wear(theme);try{localStorage.theme=theme}catch{}
  const make=SKIES[theme],canvas=$("sky");canvas.hidden=!make;if(!make){sky.step=null;return}
  if(!same||!sky.step){const c=canvas.getContext("2d"),dots=Math.min(devicePixelRatio||1,2);canvas.width=innerWidth*dots;canvas.height=innerHeight*dots;canvas.style.width=innerWidth+"px";canvas.style.height=innerHeight+"px";c.dots=dots;c.scale(dots,dots);sky.step=make(c,innerWidth,innerHeight)}
  if(!still)sky.timer=setInterval(...sky.step)}
-try{document.documentElement.dataset.theme=localStorage.theme||"red"}catch{}
+// Safari keeps its bar's first color once you have touched the page, so there a new theme opens the page again.
+const rebar=/^Apple/.test(navigator.vendor);
+function reopen(){if(!rebar||S.settings.theme==opened||!$("sheet").hidden||!$("pad").hidden)return false;try{if(localStorage.theme!=S.settings.theme)return false;sessionStorage.area=area}catch{return false}location.reload();return true}
 addEventListener("resize",()=>{if(S?.settings)paint()});document.addEventListener("visibilitychange",()=>{if(S?.settings)paint()});
 const unit=own=>S.settings.unit||own;
 const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
@@ -2398,8 +2404,8 @@ function cards(){const list=["weather",...S.tabs].filter(v=>shows(v)&&(v!="weath
  for(const v of list){const c=CARDS[v](),b=$("card-"+v),key=JSON.stringify(c);b.classList.toggle("first",v=="pis");if(b.dataset.key==key)continue;b.dataset.key=key;
   b.replaceChildren(el("span",{},el("span",{className:"name",textContent:c.name||NAMES[v]}),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0]}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))))}}
-onhashchange=view;view();
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.system.network,S.tabs]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=[];let u=unit("F");
+onhashchange=view;view();try{const a=sessionStorage.area;sessionStorage.removeItem("area");if(AREAS.some(([k])=>k==a))openArea(a)}catch{}
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.system.network,S.tabs]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=[];let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
