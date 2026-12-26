@@ -166,11 +166,13 @@ undo() {
   echo; tail -n 15 /var/lib/dkms/evdi/*/build/make.log 2>/dev/null || true
   say "Taking the driver out again"
   remove_driver || true
-  fail "$1 This Pi is back to how it was."
+  fail "$1 The driver is gone from this Pi again."
 }
 say "Installing the driver (5 to 15 minutes, because part of it is built on the Pi)"
-apt-get install -y -q displaylink-driver || undo "the driver did not install. The lines above say why."
-modinfo -k "$kernel" evdi >/dev/null 2>&1 || undo "the driver does not work with this system's version ($kernel) yet."
+# evdi is named here because on a PC the driver would otherwise bring in a different kernel to get it.
+apt-get install -y -q evdi displaylink-driver || undo "the driver did not install. The lines above say why."
+built() { modinfo -k "$kernel" evdi >/dev/null 2>&1 || [ -n "$(find "/lib/modules/$kernel/" -name 'evdi.ko*' -print -quit 2>/dev/null)" ]; }
+built || undo "the driver does not work with this system's version ($kernel) yet."
 
 install -d -m 755 /etc/pi-library
 echo "$monitor" > "$MARK"
@@ -192,7 +194,7 @@ This guide has the rest: https://github.com/jonkpirateboy/DisplayLink-on-Raspber
 DONE
 else
   cat <<DONE
-If it stays black, log out. On the login page, pick the other kind of session
-with the gear in the corner, if there is one, then log in again.
+If it stays black, unplug it, wait ten seconds and plug it in again. If that
+does not help, this shows what the driver says:  systemctl status displaylink-driver
 DONE
 fi

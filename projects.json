@@ -417,7 +417,7 @@
  {
   "id": "displaylink",
   "name": "USB monitor",
-  "version": "1.0",
+  "version": "1.1",
   "group": "Home and media",
   "what": "Use a monitor or adapter with DisplayLink through a USB port, for the Pi's desktop. Many ASUS USB monitors have it.",
   "need": "A 64-bit system with a desktop, and the monitor plugged in",
