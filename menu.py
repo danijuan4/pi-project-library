@@ -72,6 +72,9 @@ class Menu:
         if p["wires"]:
             y += 1; lines("Wiring", self.head)
             for pin, to, _ in p["wires"]: lines(f"{pin:<8} {to}", 0, " " * 9)
+        if p.get("works"):
+            y += 1; lines("Which Pi and system:", curses.A_BOLD)
+            for where, how in p["works"]: lines(where + ": " + how, self.soft)
         if p["note"]: y += 1; lines(p["note"], self.soft)
         if p["warn"]: y += 1; lines("Careful: " + p["warn"], curses.A_BOLD)
         return y

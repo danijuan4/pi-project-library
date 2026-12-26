@@ -415,6 +415,40 @@
   "warn": ""
  },
  {
+  "id": "displaylink",
+  "name": "USB monitor",
+  "version": "1.0",
+  "group": "Home and media",
+  "what": "Use a monitor or adapter with DisplayLink through a USB port, for the Pi's desktop. Many ASUS USB monitors have it.",
+  "need": "A 64-bit system with a desktop, and the monitor plugged in",
+  "time": "5 to 15 minutes, then a restart",
+  "after": "Restart the Pi and log in to its desktop. Arrange the monitor in Settings, under Displays.",
+  "installed": "/etc/pi-library/displaylink",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "It names your Pi and its system, checks that the monitor really has DisplayLink, and asks first when something may not work well. The driver comes from its maker, Synaptics.",
+  "warn": "After a big system update, the monitor can stop working until Synaptics updates the driver. If updates start to fail, uninstall this first.",
+  "works": [
+   [
+    "Pi 5 or Pi 4, Ubuntu desktop",
+    "The best match. Ubuntu is what the driver is made for."
+   ],
+   [
+    "Pi 5 or Pi 4, Raspberry Pi OS 64-bit",
+    "Others have it working, but it can need extra setup by hand."
+   ],
+   [
+    "Pi 3B+, either system",
+    "Slow. Scrolling and video lag, and the monitor may need a powered USB hub. A regular monitor on HDMI is better."
+   ],
+   [
+    "Any Pi with a 32-bit system or no desktop",
+    "Doesn't work. The installer stops before it changes anything."
+   ]
+  ]
+ },
+ {
   "id": "chirp",
   "name": "CHIRP",
   "version": "1.1",

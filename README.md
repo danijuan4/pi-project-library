@@ -22,6 +22,7 @@ Then type `pi-library` any time to open the menu. To remove a project, use the m
 - **Pi-hole** (`pi-hole.sh`): Blocks ads and trackers for every phone, tablet and computer on your Wi-Fi. It does not block YouTube ads.
 - **Shared drive** (`shared-drive.sh`): A folder on the Pi that opens in the Files app on iPhone and iPad, and on Mac and Windows.
 - **AirPlay speaker** (`airplay-speaker.sh`): Turns wired speakers into an AirPlay speaker, so an iPhone or iPad can play music through them.
+- **USB monitor** (`displaylink.sh`): Use a monitor or adapter with DisplayLink through a USB port, for the Pi's desktop. Many ASUS USB monitors have it.
 
 ## Radio and automation
 
