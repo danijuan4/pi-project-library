@@ -7,6 +7,8 @@ set -euo pipefail
 # The driver's maker, Synaptics, has its own package source. This small package adds it.
 KEYRING="https://www.synaptics.com/sites/default/files/Ubuntu/pool/stable/main/all/synaptics-repository-keyring.deb"
 MARK=/etc/pi-library/displaylink
+# Without this, Ubuntu's desktop shows no mouse cursor on a DisplayLink monitor. It has the desktop draw the cursor itself.
+CURSOR=MUTTER_DEBUG_DISABLE_HW_CURSORS=1
 
 id=displaylink
 say()  { printf '\n==> %s\n' "$*"; }
@@ -42,6 +44,7 @@ remove_driver() {
   local p found=()
   for p in displaylink-driver evdi synaptics-repository-keyring; do if known "$p"; then found+=("$p"); fi; done
   if [ ${#found[@]} -gt 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "${found[@]}"; fi
+  sed -i "/^$CURSOR\$/d" /etc/environment 2>/dev/null || true
   rm -f "$MARK"
 }
 
@@ -100,12 +103,33 @@ compgen -G '/usr/share/wayland-sessions/*.desktop' >/dev/null || compgen -G '/us
 
 # DisplayLink devices all have the maker number 17e9. Other USB monitors can't use this driver.
 usb=${USB_DEVICES:-/sys/bus/usb/devices}
-monitor="" speed="" others=""
+# One that gets too little power keeps restarting, and is there for only a moment each time. So watch for a few
+# seconds, and count how often it comes and goes. Each time it comes back, it has a new number.
+echo "Looking for the monitor (a few seconds)"
+monitor="" speed="" others="" number="" restarts=0 there=no
+stop_at=$((SECONDS + ${WATCH:-6}))
+while :; do
+  now=no
+  for d in "$usb"/*/; do
+    vendor=""; read -r vendor 2>/dev/null < "$d/idVendor" || true
+    [ "$vendor" = 17e9 ] || continue
+    now=yes; n=""; read -r n 2>/dev/null < "$d/devnum" || true
+    if [ "$there" = yes ] && [ -n "$n" ] && [ "$n" != "$number" ]; then restarts=$((restarts + 1)); fi
+    number=${n:-$number}
+    name=$(cat "$d/manufacturer" "$d/product" 2>/dev/null | tr '\n' ' ' | tr -cd '[:print:]' || true)
+    if [ -n "$name" ] || [ -z "$monitor" ]; then monitor=${name:-DisplayLink device}; fi
+    speed=$(cat "$d/speed" 2>/dev/null || echo "$speed")
+    break
+  done
+  if [ "$there" = yes ] && [ $now = no ]; then restarts=$((restarts + 1)); fi
+  there=$now
+  [ "$SECONDS" -lt "$stop_at" ] || break
+  sleep 0.05
+done
 for d in "$usb"/*/; do
   [ -e "$d/idVendor" ] || continue
-  name=$(cat "$d/manufacturer" "$d/product" 2>/dev/null | tr '\n' ' ' | tr -cd '[:print:]' || true)
-  if [ "$(cat "$d/idVendor")" = 17e9 ]; then monitor=${name:-DisplayLink device}; speed=$(cat "$d/speed" 2>/dev/null || true)
-  elif [ "$(cat "$d/bDeviceClass" 2>/dev/null)" != 09 ]; then others+="  $(cat "$d/idVendor"):$(cat "$d/idProduct" 2>/dev/null) $name"$'\n'; fi
+  [ "$(cat "$d/bDeviceClass" 2>/dev/null)" != 09 ] || continue
+  others+="  $(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null) $(cat "$d/manufacturer" "$d/product" 2>/dev/null | tr '\n' ' ' | tr -cd '[:print:]' || true)"$'\n'
 done
 if [ -z "$monitor" ]; then
   echo "Other USB devices that are plugged in:"; printf '%s' "${others:-  none
@@ -113,6 +137,10 @@ if [ -z "$monitor" ]; then
   fail "no DisplayLink monitor was found, so nothing was changed. Plug it into this Pi and run this again. If it is plugged in, it either needs more power, such as from a powered USB hub, or it is not a DisplayLink monitor."
 fi
 echo "Found: $monitor"
+# Once can be a monitor that was only just plugged in.
+if [ "$restarts" -gt 1 ] || [ "$there" = no ]; then
+  warnings+=("The monitor keeps turning off and on again. It is most likely not getting enough power from this Pi, and it will not work until that is fixed. Use a USB 3 hub that has its own power adapter, or try another USB 3 cable.")
+fi
 case "$model" in *"Pi 4"*|*"Pi 5"*)
   if [ "${speed:-0}" -lt 5000 ] 2>/dev/null; then echo "It is on a slow USB 2 connection. Move it to a blue port."; fi ;;
 esac
@@ -176,6 +204,10 @@ built || undo "the driver does not work with this system's version ($kernel) yet
 
 install -d -m 755 /etc/pi-library
 echo "$monitor" > "$MARK"
+if [ "$distro" = ubuntu ] && ! grep -q "^${CURSOR%=*}=" /etc/environment 2>/dev/null; then
+  if [ -s /etc/environment ] && [ -n "$(tail -c 1 /etc/environment)" ]; then echo >> /etc/environment; fi
+  echo "$CURSOR" >> /etc/environment
+fi
 
 cat <<DONE
 
@@ -184,6 +216,9 @@ The driver is installed. Two steps left:
   1. Restart this Pi:  sudo reboot
   2. Log in to the desktop on the Pi. The monitor should come on by itself.
      To arrange it, open Settings, then Displays.
+
+If the desktop warns of low voltage, or the monitor keeps turning off and on, it
+needs more power than this Pi can give. Use a USB 3 hub with its own power adapter.
 
 DONE
 if [ "$distro" = pi-os ]; then
