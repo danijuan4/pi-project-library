@@ -699,7 +699,7 @@ if [ "${1:-}" = --uninstall ]; then
   remove_gps
   remove_wifi
   remove_updater
-  rm -f "$opener" "$keys" "$ecobee" "$arlo"
+  rm -f "$opener" "$keys" "$ecobee" "$arlo" /opt/pi-library/dash.min.js
   as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
@@ -722,6 +722,18 @@ install_updater
 install_brightness
 install_gps
 install_wifi
+# The player for live video of Arlo cameras. Everything else works without it.
+player=/opt/pi-library/dash.min.js
+player_sum=b33e35275a6013ba0b702f9f5301f7197c3a1b3b83f48c797540d32a0979c89a
+if ! echo "$player_sum  $player" | sha256sum -c --status 2>/dev/null; then
+  install -d -m 755 /opt/pi-library
+  if curl -fsSL --max-time 120 "${PI_LIBRARY_URL:-https://raw.githubusercontent.com/danijuan4/pi-project-library/main}/dash.min.js" -o "$player.new" && echo "$player_sum  $player.new" | sha256sum -c --status; then
+    chmod 644 "$player.new"; mv "$player.new" "$player"
+  else
+    rm -f "$player.new"
+    say "The player for live camera video could not be downloaded. Everything else works, and the next update tries again."
+  fi
+fi
 install_service "Command center" no-pins pi-library <<'PYTHON'
 import base64, glob, hashlib, hmac, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
 from urllib.parse import parse_qs
@@ -782,7 +794,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.27"  # goes up with every release of this project
+VERSION = "1.28"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2080,6 +2092,8 @@ ARLO_SIGN, ARLO_API = "https://ocapi-app.arlo.com", "https://myapi.arlo.com"
 ARLO_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "arlo.json")
 ARLO_QUIET, ARLO_LIST, ARLO_HUB, ARLO_SLOW = 300, 1800, 1500, 60  # seconds: a silent line, the list of cameras, a word to the base station, a picture
 ARLO_LATE, ARLO_AGAIN = 600, 60  # seconds: how long a code is asked for, and before another one
+ARLO_LEFT, ARLO_START = 20, 25  # seconds: until live video ends after the last viewer, and for a camera to wake up
+ARLO_PLAYER, ARLO_NEAR = "/opt/pi-library/dash.min.js", None
 ARLO_WAYS = {"EMAIL": "email", "SMS": "text", "PUSH": "app"}
 ARLO_BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 arlo = {}  # {"email", "password", "device": a made-up name for this Pi, "trust": cookies by which Arlo knows it}; none of it goes to the page
@@ -2090,6 +2104,7 @@ arlo_wake = threading.Event()
 arlo_seen = {"cameras": [], "listed": -1e9, "live": False, "problem": None, "busy": None, "note": None, "stream": None, "asks": False}
 arlo_info = {}  # camera -> what its base station last said, and the picture that was asked for
 arlo_pictures = {}  # camera -> {"data", "at"}, only in memory
+arlo_streams = {}  # camera -> its live video, with the address and pass that stay on this Pi
 arlo_opener = {"now": None}
 ARLO_WORDS = {
     "away": "Arlo's service can't be reached. Check the internet connection", "odd": "Arlo gave an answer this version doesn't understand. Its service may have changed", "refused": "Arlo did not accept that",
@@ -2305,7 +2320,7 @@ def arlo_hang_up():
 
 def arlo_forget(note=None):
     with lock:
-        arlo.clear(); arlo_login.clear(); arlo_info.clear(); arlo_pictures.clear(); arlo_pass.update(token=None, user=None, until=0); arlo_seen.update(cameras=[], listed=-1e9, problem=None, note=note, asks=False)
+        arlo.clear(); arlo_login.clear(); arlo_info.clear(); arlo_pictures.clear(); arlo_streams.clear(); arlo_pass.update(token=None, user=None, until=0); arlo_seen.update(cameras=[], listed=-1e9, problem=None, note=note, asks=False)
         try: os.unlink(ARLO_SAVE)
         except FileNotFoundError: pass
     arlo_hang_up()
@@ -2437,6 +2452,61 @@ def take_picture(q):
         with lock: info.pop("asked", None); info["note"] = error.kind
         if error.kind == "signed-out": arlo_hang_up()
 
+def live_camera(q):
+    """Starts live video from one camera, or joins it. It drains the battery, so it ends soon after the last viewer leaves."""
+    with lock:
+        camera = next((c for c in arlo_seen["cameras"] if c["id"] == q.get("id")), None)
+        if not camera or not arlo_on() or arlo_hidden(camera): raise Bad("That camera is no longer here.")
+        if not os.path.exists(ARLO_PLAYER): raise Bad("The video player is missing on this Pi. Update Command center again to get it.")
+        if not arlo_seen["live"]: raise Bad("Not connected to Arlo yet. Try again in a moment.")
+        turn = arlo_streams.setdefault(camera["device"], {"url": None, "seen": 0, "turn": threading.Lock()})
+    with turn["turn"]:
+        if turn["url"] and time.monotonic() - turn["seen"] < ARLO_LEFT: turn["seen"] = time.monotonic(); return
+        try: data = arlo_send(camera["hub"], camera["cloud"], "set", camera["kind"] + "/" + camera["device"], {"activityState": "startUserStream", "cameraId": camera["device"]}, "/hmsweb/users/devices/startStream")
+        except HeatError as error:
+            if error.kind == "signed-out": arlo_hang_up()
+            raise Bad(ARLO_WORDS[error.kind] + ".")
+        address = str(data.get("url") if isinstance(data, dict) else "").replace(":80/", "/")
+        if address.startswith("http://") and not ARLO_NEAR: address = "https://" + address[7:]
+        if not re.match(ARLO_NEAR or r"https://[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?/", address): raise Bad("Arlo sent live video in a form that this version can't show (" + (re.match(r"[a-z]{1,8}(?=:)", address) or ["none"])[0] + ").")
+        turn.update(url=address, seen=time.monotonic(), key=(urllib.parse.parse_qs(urllib.parse.urlsplit(address).query).get("egressToken") or [""])[0], ready=False)
+    def end():
+        while time.monotonic() - turn["seen"] < ARLO_LEFT: time.sleep(1)
+        turn["url"] = None
+        if not arlo_on(): return
+        try: arlo_send(camera["hub"], camera["cloud"], "set", camera["kind"] + "/" + camera["device"], {"activityState": "idle"})
+        except HeatError: pass  # Arlo also ends it by itself when nobody watches
+    threading.Thread(target=end, daemon=True).start()
+
+def live_part(name, rest, span=None):
+    """(status, kind, what Arlo sent, its range) for one piece of live video. The page only ever talks to this Pi."""
+    with lock:
+        camera = next((c for c in arlo_seen["cameras"] if c["id"] == name), None)
+        turn = arlo_streams.get(camera["device"]) if camera and arlo_on() and not arlo_hidden(camera) else None
+    if not turn or not turn["url"]: return 404, "text/plain", b"Not live", None
+    turn["seen"] = time.monotonic(); start = turn["url"]; home = "/".join(start.split("/")[:3])
+    address = start if rest == "start.mpd" else home + rest[1:] if rest.startswith("@/") else urllib.parse.urljoin(start, rest)
+    if not address.startswith(home + "/"): return 404, "text/plain", b"Not found", None
+    headers = {"Accept": "*/*", "Accept-Encoding": "identity", "Origin": "https://my.arlo.com", "Referer": "https://my.arlo.com/", "User-Agent": ARLO_BROWSER, **({"Egress-Token": turn["key"]} if turn["key"] else {}), **({"Range": span} if span else {})}
+    ends = time.monotonic() + (0 if turn["ready"] or rest != "start.mpd" else ARLO_START)
+    while True:
+        try:
+            with heat_plain.open(urllib.request.Request(address, headers=headers), timeout=20) as r: status, data, part = r.status, r.read(20000000), r.headers.get("Content-Range")
+            if rest != "start.mpd": return status, "application/octet-stream", data, part
+            if b"<MPD" in data[:3000]: break
+        except urllib.error.HTTPError as error:
+            status, to = error.code, error.headers.get("Location"); error.close()
+            if rest == "start.mpd" and to and 300 < status < 309:  # another of Arlo's servers has it
+                to = urllib.parse.urljoin(address, to)
+                if to.split(":")[0] == address.split(":")[0] and turn.get("moved", 0) < 5: turn.update(url=to, moved=turn.get("moved", 0) + 1); address = to; home = "/".join(to.split("/")[:3]); continue
+        except (OSError, http.client.HTTPException, ValueError): status = 502
+        if time.monotonic() > ends or not turn["url"]: return 502, "text/plain", str(status).encode(), None
+        turn["seen"] = time.monotonic(); time.sleep(1)  # the camera is still waking up
+    turn["ready"] = True
+    # Whole addresses point back here, and the page keeps its own time.
+    text = data.decode("utf-8", "replace").replace(home + "/", "/live/" + name + "/@/"); text = re.sub(r"<UTCTiming\b[^>]*?/>|<UTCTiming\b.*?</UTCTiming>", "", text, flags=re.S)
+    return 200, "application/dash+xml", text.encode(), None
+
 def camera_picture(name):
     """The newest picture of a camera, for the page."""
     with lock:
@@ -2458,8 +2528,19 @@ def arlo_state():
         return {"signed": bool(arlo) and not arlo_seen["busy"], "code": arlo_login.get("kind") if not arlo_seen["busy"] else None, "asks": arlo_seen["asks"], "busy": arlo_seen["busy"], "note": arlo_seen["note"], "problem": arlo_seen["problem"], "live": arlo_seen["live"], "cameras": [shown(c) for c in arlo_order() if not arlo_hidden(c)], "all": [{"id": c["id"], "name": c["name"], "on": not arlo_hidden(c)} for c in arlo_order()]}
 
 class Pictures(Handler):
-    """The page's usual server, with the camera pictures behind the same sign-in."""
+    """The page's usual server, with the camera pictures and live video behind the same sign-in."""
     def do_GET(self):
+        if self.path == "/dash.min.js":
+            if not self.allowed(): return
+            try:
+                with open(ARLO_PLAYER, "rb") as f: return self.reply(200, "text/javascript", f.read(), {"Cache-Control": "private, max-age=86400"})
+            except OSError: return self.reply(404, "text/plain", b"Not found")
+        live = re.fullmatch(r"/live/([0-9a-f]{12})/([!-~]+)", self.path)
+        if live:
+            if not self.allowed(): return
+            status, kind, data, part = live_part(live[1], live[2], self.headers.get("Range"))
+            try: return self.reply(status, kind, data, {"Content-Range": part} if part else {})
+            except OSError: return  # the viewer left
         name = re.fullmatch(r"/camera/([0-9a-f]{12})", self.path)
         if not name: return super().do_GET()
         if not self.allowed(): return
@@ -2467,6 +2548,7 @@ class Pictures(Handler):
         if data: self.reply(200, "image/jpeg", data)
         else: self.reply(404, "text/plain", b"Not found")
 Handler = Pictures  # serve() uses this one
+PAGE_RULES = PAGE_RULES.replace("script-src", "script-src 'self'").replace("img-src", "media-src blob:; img-src")  # the video player and what it plays
 
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
@@ -2554,7 +2636,7 @@ button.card{container-type:size;min-height:0;padding:0;overflow:hidden;position:
 @container (max-height:125px){.card .lines>.less{display:none}}
 .film{display:block;width:100%;height:100%;object-fit:cover;background:#0006}.cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:8px;margin-top:8px;justify-content:center}.fit .cams{margin-top:8px}
 .shot{position:relative;display:block;padding:0;border:0;border-radius:12px;overflow:hidden;aspect-ratio:16/9;background:var(--tile);color:#fff;font:inherit;text-align:left;cursor:pointer}.shot>.under{position:absolute;inset:auto 0 0;padding:26px 10px 8px;background:linear-gradient(transparent,#000c);display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline;line-height:1.25;font-size:clamp(13px,calc(var(--shot,320px)*.05),18px)}.shot b{font-size:1.1em}.shot .stat,#full .stat{color:#fffd;font-size:inherit}.shot .hot,#full .hot{font-size:inherit}
-#full{position:fixed;inset:0;z-index:7;background:#000;color:#fff}#full-film{position:absolute;inset:0;cursor:pointer}#full-film .film{object-fit:contain;background:none}#full-bar{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:8px;padding:34px max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));background:linear-gradient(transparent,#000d);font-size:17px}#full-bar>span{flex:1;min-width:0;display:grid;line-height:1.3}#full-bar b{font-size:20px}#full-bar .btn{flex:none}#full-bar .btn:disabled{opacity:.5}
+#full{position:fixed;inset:0;z-index:7;background:#000;color:#fff}#full-film{position:absolute;inset:0;cursor:pointer}#full-film .film{position:absolute;inset:0;object-fit:contain;background:none}#full .live{font-weight:700}#full .live::before{content:"";display:inline-block;width:.65em;height:.65em;border-radius:50%;background:#ff4d4d;margin-right:.45em}#full-bar{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:8px;padding:34px max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));background:linear-gradient(transparent,#000d);font-size:17px}#full-bar>span{flex:1;min-width:0;display:grid;line-height:1.3}#full-bar b{font-size:20px}#full-bar .btn{flex:none}#full-bar .btn:disabled{opacity:.5}
 .card>.films{padding:0;display:grid;grid-template-columns:1fr;gap:2px}.card>.films.f2,.card>.films.f4{grid-template-columns:1fr 1fr}.card>.films.f3{grid-template-columns:1fr 1fr}.films.f3>:first-child{grid-row:span 2}.films .film{min-height:0}.card>.over-film{background:linear-gradient(#000a,transparent 38%,transparent 62%,#000b)}.over-film .name,.over-film .stat{color:#fff}
 #grow{position:fixed;z-index:3;background:var(--tile);border-radius:14px;transform-origin:0 0;pointer-events:none;will-change:transform,opacity}
 </style><script>
@@ -2779,21 +2861,33 @@ function cameras(){const a=S.arlo;if(!a)return[];const note=(x,hot)=>el("span",{
   if(a.busy)return[head(...said),line("This can take up to a minute.")];
   return[head(...said),line("Use a second Arlo account that you shared your cameras with. Your main one could get signed out of the Arlo app."),line("Arlo has no other way to stay signed in, so "+here()+" saves the password in a private file. Signing out deletes it."),el("div",{className:"acts",style:"margin:14px 4px"},el("button",{className:"btn",textContent:"Sign In To Arlo",onclick:()=>openBoard({title:"Email for your second Arlo account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"Arlo password for "+email,secret:true,yes:"Sign In",ok:v=>v.length>0,done:v=>call("arlo-login",{email,password:v})});return true}})}))]}
  const ask=!a.asks?[]:kiosk?[acts(btn("Get A New Code",()=>call("arlo-resend",{})))]:[line("On "+here()+"'s own screen, use this tab to enter one. Without a screen, open a terminal or connect with SSH, then type:"),ssh()];
- const grid=el("div",{className:"cams"},...a.cameras.map(c=>{const [words,hot]=told(c),b=el("button",{className:"shot",onclick:()=>{zoomed=c.id;full()}},film(c,"page"),el("span",{className:"under"},el("b",{textContent:c.name}),el("span",{className:hot?"hot":"stat",textContent:words||(c.picture?"":"No picture yet")})));b.setAttribute("aria-label",c.name+(words?", "+words:"")+". Open full screen");return b}));
+ const grid=el("div",{className:"cams"},...a.cameras.map(c=>{const [words,hot]=told(c),b=el("button",{className:"shot",onclick:()=>{zoomed=c.id;full();if(a.live&&!c.off&&c.online!==false)goLive(c.id)}},film(c,"page"),el("span",{className:"under"},el("b",{textContent:c.name}),el("span",{className:hot?"hot":"stat",textContent:words||(c.picture?"":"No picture yet")})));b.setAttribute("aria-label",c.name+(words?", "+words:"")+". Open full screen");return b}));
  const fine=kiosk&&a.live&&!a.problem&&!said.length;  // then the pictures get all the room
  return[...(fine?[]:[head(...said,a.problem?note(a.problem,true):note(a.live?"Connected":"Connecting"))]),...ask,...(!a.cameras.length&&a.all.length?[line("Every camera is hidden. To show one, tap Settings, then turn it on.")]:[]),grid]}
 // What to know about a camera in a few words, and whether it is trouble.
 function told(c){const low=c.battery!=null&&c.battery<=20&&!c.charging,power=c.battery==null?"":"Battery "+c.battery+"%"+(c.charging?", charging":low?", low":""),bad=c.off?"Switched off in the Arlo app":c.online===false?"Not connected":c.note;return bad?[bad,true]:c.taking?["Taking a picture..."]:[[c.at&&hours(c.at),power].filter(Boolean).join(" \u00b7 "),low]}
 // All of them on one screen: as many next to each other as makes the pictures largest.
 function spread(){const g=document.querySelector("#cameras .cams"),n=g?.children.length;if(!n)return false;const gap=8,W=g.clientWidth,H=document.querySelector("main").getBoundingClientRect().bottom-8-g.getBoundingClientRect().top;let best=0,columns=1;for(let c=1;c<=n;c++){const r=Math.ceil(n/c),w=Math.min((W-gap*(c-1))/c,(H-gap*(r-1))/r*16/9);if(w>best){best=w;columns=c}}best=Math.floor(best);g.style.gridTemplateColumns=`repeat(${columns},${best}px)`;g.style.setProperty("--shot",best+"px");return true}
+// Live video. It ends by itself after a while, because it drains the battery of the camera.
+const WATCH=5*60e3,lives={};let player=null;
+const getPlayer=()=>player??=new Promise((yes,no)=>{const s=el("script",{src:"/dash.min.js",onload:()=>yes(window.dashjs),onerror:()=>{player=null;s.remove();no(Error("The video player is missing. Update Command center again to get it."))}});document.head.append(s)});
+function goLive(id){if(lives[id]?.on)return;const video=el("video",{className:"film",muted:true,playsInline:true,disableRemotePlayback:true}),v=lives[id]={on:true,video,say:"Starting live video...",ends:0};
+ const say=(words,on)=>{if(lives[id]!=v)return;Object.assign(v,{say:words,on:on==true});if(!v.on)end();full()},end=()=>{v.on=false;clearTimeout(v.timer);video.remove();try{v.dash?.reset()}catch{}v.dash=null},fail=why=>{if(v.on)say("No live video: "+why)};
+ v.stop=()=>{delete lives[id];end()};v.timer=setTimeout(()=>fail("the camera may be busy or out of reach"),60000);
+ video.addEventListener("playing",()=>{if(!v.on||v.shown)return;v.shown=true;clearTimeout(v.timer);v.timer=setTimeout(()=>say("Live video paused to save the battery"),WATCH);say("Live",true)});
+ (async()=>{try{const dash=await getPlayer();if(!v.on)return;const r=await fetch("/arlo-live",{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify({id})});if(!r.ok)throw Error((await r.json()).error.replace(/\.$/,""));if(!v.on)return;
+  const d=v.dash=dash.MediaPlayer().create();d.updateSettings({debug:{logLevel:0},streaming:{utcSynchronization:{enabled:false},timeShiftBuffer:{calcFromSegmentTimeline:true},manifestRequestTimeout:40000,buffer:{bufferTimeAtTopQuality:8,bufferToKeep:4}}});
+  d.on("error",e=>{const x=e.error||{},code=x.code??"";fail([32,33,34].includes(code)||/codec|supported/i.test(x.message||"")?"this browser can't play the camera's video format (code "+code+")":"the video stopped (code "+code+")")});
+  d.initialize(video,"/live/"+id+"/start.mpd",true)}catch(e){fail(e instanceof TypeError?"the Command Center is not answering":e.message)}})();full()}
 // One camera on the whole screen.
-function full(){const box=$("full"),c=$("view-cameras").hidden?null:S?.arlo?.signed&&S.arlo.cameras.find(c=>c.id==zoomed);if(!c){zoomed=null;if(!box.hidden){box.hidden=true;box.replaceChildren()}return}
+function full(){const box=$("full"),c=$("view-cameras").hidden?null:S?.arlo?.signed&&S.arlo.cameras.find(c=>c.id==zoomed);if(!c){zoomed=null;for(const x of Object.values(lives))x.stop();if(!box.hidden){box.hidden=true;box.replaceChildren()}return}
  const [words,hot]=told(c),a=S.arlo,shut=()=>{const id=zoomed;zoomed=null;full();[...document.querySelectorAll("#cameras .shot")][a.cameras.findIndex(x=>x.id==id)]?.focus({preventScroll:true})},opened=box.hidden;
- const key=JSON.stringify([c,a.live]);if(!opened&&box.dataset.key==key)return;box.dataset.key=key;
- if(opened){const take=el("button",{className:"btn",id:"full-take"}),close=el("button",{className:"btn",id:"full-shut",textContent:"Close",onclick:shut});box.replaceChildren(el("div",{id:"full-film",onclick:shut}),el("div",{id:"full-bar"},el("span",{},el("b",{}),el("span",{})),take,close));box.hidden=false;close.focus({preventScroll:true})}
- box.setAttribute("aria-label",c.name);const seen=film(c,"full");if($("full-film").firstChild!=seen)$("full-film").replaceChildren(seen);
- const [name,say]=$("full-bar").firstChild.children;name.textContent=c.name;say.className=hot?"hot":"stat";say.textContent=words||(c.picture?"":"No picture yet");
- const take=$("full-take");take.textContent=c.taking?"Taking...":"New Picture";take.disabled=c.taking||!a.live||c.off||c.online===false;take.onclick=()=>call("arlo-picture",{id:c.id})}
+ const v=lives[c.id],key=JSON.stringify([c,a.live,v?.say,v?.on,v?.shown]);if(!opened&&box.dataset.key==key)return;box.dataset.key=key;
+ if(opened){const take=el("button",{className:"btn",id:"full-take"}),close=el("button",{className:"btn",id:"full-shut",textContent:"Close",onclick:shut});box.replaceChildren(el("div",{id:"full-film",onclick:shut}),el("div",{id:"full-bar"},el("span",{},el("b",{}),el("span",{})),take,el("button",{className:"btn",id:"full-live",textContent:"Go Live"}),close));box.hidden=false;close.focus({preventScroll:true})}
+ box.setAttribute("aria-label",c.name);const seen=v?.on&&v.shown?[v.video]:v?.on?[v.video,film(c,"full")]:[film(c,"full")],now=$("full-film").children;if(now.length!=seen.length||seen.some((x,i)=>x!=now[i])){if(v?.on&&v.shown&&now[0]==v.video)now[1]?.remove();else $("full-film").replaceChildren(...seen)}
+ const [name,say]=$("full-bar").firstChild.children;name.textContent=c.name;const battery=c.battery==null?"":" \u00b7 Battery "+c.battery+"%";say.className=v?(v.on?(v.shown?"live":"stat"):"hot"):hot?"hot":"stat";say.textContent=v?v.say+(v.shown&&v.on?battery:""):words||(c.picture?"":"No picture yet");const able=a.live&&!c.off&&c.online!==false;$("full-live").hidden=!!v?.on||!able;$("full-live").onclick=()=>{delete lives[c.id];goLive(c.id)};
+ const take=$("full-take");take.textContent=c.taking?"Taking...":"New Picture";take.hidden=!!v?.on;take.disabled=c.taking||!able;take.onclick=()=>{delete lives[c.id];call("arlo-picture",{id:c.id})}}
+addEventListener("visibilitychange",()=>{if(document.hidden){for(const x of Object.values(lives))x.stop();full()}});
 addEventListener("keydown",e=>{if(e.key=="Escape"&&!$("full").hidden)$("full-shut").click()});
 async function flushAim(){const a=aim;if(!a)return;clearTimeout(a.timer);await call("thermostat",{what:a.what,value:a.value});if(aim===a){aim=null;shown="";draw();fit()}}
 function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
@@ -2918,7 +3012,7 @@ def main():
     load(ARLO_SAVE, arlo)
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON
