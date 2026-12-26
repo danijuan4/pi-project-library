@@ -44,7 +44,7 @@
  {
   "id": "command-center",
   "name": "Command center",
-  "version": "1.22",
+  "version": "1.23",
   "group": "Pins and sensors",
   "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. Settings has Wi-Fi networks, the brightness, color themes and more, and it can show the weather. Other tabs control an ecobee thermostat, and show an EcoFlow Delta 3 Max Plus, your internet and network connections, and a Starlink dish. The main screen can be tabs, or widgets that open into full pages.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
