@@ -448,7 +448,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.10"  # goes up with every release of this project
+VERSION = "1.11"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -480,10 +480,11 @@ def update_status():
     else: words = ""
     return {"state": state, "text": words, "restart": state != "running" and os.path.exists(UPDATE_DIR + "/restart")}
 
-def app_status():
-    """How this program's own update is going. None if it can't be updated from here."""
-    if not os.path.exists(RUN + f"/pi-library-{APP}.sock"): return None
-    name, path = APP.replace("-", " ").capitalize(), f"{UPDATE_DIR}/{APP}.state"
+def app_status(app=None):
+    """How a project's own update is going. None if it can't be updated from here."""
+    app = app or APP
+    if not os.path.exists(RUN + f"/pi-library-{app}.sock"): return None
+    name, path = app.replace("-", " ").capitalize(), f"{UPDATE_DIR}/{app}.state"
     try:
         with open(path) as f: how, *reason = f.read().splitlines()
         when = os.path.getmtime(path)
@@ -493,6 +494,22 @@ def app_status():
     if how == "failed" and age < 86400: return {"name": name, "state": how, "text": f"{name} update failed{clock}: " + " ".join(reason)}
     if how in ("done", "current") and age < 600: return {"name": name, "state": "done", "text": name + (" updated" if how == "done" else " is already up to date, checked") + clock}
     return {"name": name, "state": "idle", "text": ""}
+
+PROGRAMS = "/opt/pi-library"
+center_seen = {"at": None, "version": None}
+
+def center_status():
+    """Command center, if it is on this Pi too, so that one on another Pi can show and update it."""
+    if APP == "command-center": return None
+    try:
+        path = PROGRAMS + "/command-center.py"
+        at = os.stat(path).st_mtime_ns
+        if at != center_seen["at"]:
+            with open(path) as f: found = re.search(r'^VERSION = "([\d.]+)"', f.read(), re.M)
+            center_seen.update(at=at, version=found and found[1])
+    except (OSError, ValueError): return None
+    status = app_status("command-center")
+    return status and {**status, "version": center_seen["version"]}
 
 def knock(path):
     """Ask systemd to run one of the fixed scripts. It answers "ok" or why it will not."""
@@ -511,6 +528,8 @@ def start_update(_):
 def start_reboot(_): knock(REBOOT_SOCKET)
 
 def start_app_update(_): knock(RUN + f"/pi-library-{APP}.sock")
+
+def start_center_update(_): knock(RUN + "/pi-library-command-center.sock")
 
 MODEL = "/proc/device-tree/model"
 
@@ -573,7 +592,7 @@ def system():
     except (OSError, ValueError): chip = None
     return {"version": VERSION, "id": machine(), "host": socket.gethostname(), "model": model(), "chip": chip, "memory": round(100 - 100 * memory["MemAvailable"] / memory["MemTotal"]),
             "load": min(100, round(os.getloadavg()[0] / os.cpu_count() * 100)), "disk": round(100 * disk.used / disk.total),
-            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "network": network()}
+            "up": int(float(open("/proc/uptime").read().split()[0])), "projects": library_projects(), "update": update_status(), "reboot": os.path.exists(REBOOT_SOCKET), "app": app_status(), "center": center_status(), "network": network()}
 
 def certificate():
     """This Pi's own certificate, made once. The key stays the same for good, so other Pis can recognize it."""
@@ -929,7 +948,7 @@ def locked(action, keep=True):
     return run
 
 ACTIONS = {"add-device": locked(add_device), "remove-device": locked(remove_device), "add-rule": locked(add_rule),
-           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update, "reboot": start_reboot, "update-app": start_app_update}
+           "remove-rule": locked(remove_rule), "set": locked(set_value, keep=False), "unit": locked(set_unit), "update": start_update, "reboot": start_reboot, "update-app": start_app_update, "update-center": start_center_update}
 
 def sources():
     return ["cpu"] + sorted(os.path.basename(p) for p in glob.glob(os.path.join(W1, "28-*")))

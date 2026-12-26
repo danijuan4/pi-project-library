@@ -2,7 +2,7 @@
  {
   "id": "control-panel",
   "name": "Control panel",
-  "version": "1.10",
+  "version": "1.11",
   "group": "Pins and sensors",
   "what": "A web page for your phone with switches, fan speeds, live sensor readings and automatic rules, such as: when the garage goes above 85°F, turn the fan on.",
   "need": "Any Pi with free pins",
@@ -44,7 +44,7 @@
  {
   "id": "command-center",
   "name": "Command center",
-  "version": "1.18",
+  "version": "1.19",
   "group": "Pins and sensors",
   "what": "A touch screen dashboard for all your Pis: live readings, switches and fan speeds from every control panel, the health of each Pi, and buttons to update it, reboot it or get the newest version of this project. Settings has Wi-Fi networks, the brightness, color themes and more, and it can show the weather. Other tabs control an ecobee thermostat, and show an EcoFlow Delta 3 Max Plus, your internet and network connections, and a Starlink dish.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",
