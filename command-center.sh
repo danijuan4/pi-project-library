@@ -688,6 +688,7 @@ home=$(getent passwd "$owner" | cut -d: -f6)
 autostart="$home/.config/labwc/autostart"
 opener=/usr/local/bin/pi-command-center
 keys=/usr/local/bin/pi-ecoflow
+ecobee=/usr/local/bin/pi-ecobee
 as_owner() { sudo -u "$owner" -H "$@"; }
 
 if [ "${1:-}" = --uninstall ]; then
@@ -697,7 +698,7 @@ if [ "${1:-}" = --uninstall ]; then
   remove_gps
   remove_wifi
   remove_updater
-  rm -f "$opener" "$keys"
+  rm -f "$opener" "$keys" "$ecobee"
   as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
@@ -780,7 +781,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.19"  # goes up with every release of this project
+VERSION = "1.20"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2294,7 +2295,7 @@ $("pad-yes").onclick=async()=>{$("pad-say").textContent=code?padFor.wait:"";$("p
 let aim=null;
 function heating(){const t=S.thermostat;if(!t)return[];const u=myUnit(),r=t.reading,note=(x,hot)=>el("span",{className:hot?"hot":"stat",textContent:x}),line=x=>el("p",{style:"margin:8px 4px;max-width:700px",textContent:x}),btn=(x,f,label)=>{const b=el("button",{className:"btn",textContent:x,onclick:f});if(label)b.setAttribute("aria-label",label);return b};
  const head=(name,...k)=>el("div",{className:"pi"},el("h2",{textContent:name}),...k),said=t.busy?[note(t.busy+"...")]:t.note?[note(t.note,true)]:[],acts=(...k)=>el("div",{className:"acts",style:"margin:14px 4px"},...k);
- if(!t.signed){if(!kiosk)return[head("ecobee",...said),line("Sign in on "+here()+"'s own screen. That keeps your ecobee password off other devices.")];
+ if(!t.signed){if(!kiosk)return[head("ecobee",...said),line("Sign in on "+here()+" itself, not in this browser. On its own screen, use this tab. Without a screen, open a terminal or connect with SSH, then type:"),el("p",{style:"margin:8px 4px"},el("code",{style:"font-size:24px;font-weight:700",textContent:"pi-ecobee"})),line("Your password goes only to ecobee and is not saved.")];
   if(t.busy)return[head("ecobee",...said),line("This can take up to a minute.")];
   if(t.code)return[head("ecobee",...said),line(t.code=="text"?"ecobee sent you a text message with a code.":"Open your authenticator app for the code."),acts(btn("Enter Code",()=>showPad({size:6,name:"Verification code",say:"The six digits from "+(t.code=="text"?"the text message":"your app"),yes:"Continue",wait:"Checking",done:v=>call("thermostat-code",{code:v})})),btn("Start Over",()=>call("thermostat-logout",{})))];
   return[head("ecobee",...said),line("Sign in with your ecobee account. Apple Home stays as it is."),line("Your password goes only to ecobee and is not saved. "+here()+" keeps a sign-in that you can remove here."),acts(btn("Sign In To Ecobee",()=>openBoard({title:"Email for your ecobee account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"ecobee password for "+email,secret:true,yes:"Sign In",ok:v=>v.length>0,done:v=>call("thermostat-login",{email,password:v})});return true}})))]}
@@ -2393,7 +2394,7 @@ if __name__ == "__main__": main()
 PYTHON
 remember_version
 
-# The pass for this Pi's own screen and for pi-ecoflow. Only your account can read it.
+# The pass for this Pi's own screen, pi-ecoflow and pi-ecobee. Only your account can read it.
 as_owner mkdir -p "$home/.config/pi-library"
 as_owner chmod 700 "$home/.config/pi-library"
 printf '%s' "$token" | as_owner bash -c 'umask 077; cat > "$1"' - "$home/.config/pi-library/screen-token"
@@ -2420,7 +2421,64 @@ except (OSError, ValueError, KeyError): sys.exit("Not saved. Command center is n
 print(f"Saved. {found['name']} is on the EcoFlow Power Monitoring tab.")
 if found["problem"]: print("EcoFlow says: " + found["problem"])
 PROGRAM
-chmod 755 "$keys"
+cat > "$ecobee" <<'PROGRAM'
+#!/usr/bin/env python3
+# Signs Command center on this Pi in to your ecobee account, for a Pi without a screen.
+# To sign out again:  pi-ecobee --sign-out
+import getpass, json, os, sys, time, urllib.error, urllib.request
+
+try:
+    with open(os.path.expanduser("~/.config/pi-library/screen-token")) as f: token = f.read().strip()
+except OSError: sys.exit("Run this from the account that installed Command center, without sudo.")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    request = urllib.request.Request("http://localhost:8081/" + path, None if body is None else json.dumps(body).encode(), {"Cookie": "screen=" + token, "X-Panel": "1"})
+    try:
+        with opener.open(request, timeout=60) as answer: return json.load(answer)["thermostat"]
+    except urllib.error.HTTPError as error:
+        try: why = json.load(error)["error"]
+        except (ValueError, KeyError): why = f"Command center answered with error {error.code}. Install it again from the menu."
+        sys.exit(why)
+    except (OSError, ValueError, KeyError): sys.exit("Command center is not answering on this Pi.")
+
+def finished():
+    """Signing in runs on its own, so this waits until it is done."""
+    ends = time.monotonic() + 300
+    while time.monotonic() < ends:
+        now = ask("state")
+        if not now or not now["busy"]: return now or {"signed": False, "code": None, "note": "The Thermostat tab was switched off"}
+        time.sleep(1)
+    sys.exit("This is taking too long. Look at the Thermostat tab in a few minutes.")
+
+def main():
+    if sys.argv[1:] == ["--sign-out"]:
+        ask("thermostat-logout", {})
+        return print("Signed out. This Pi no longer has a sign-in to ecobee.")
+    if sys.argv[1:]: sys.exit("Type pi-ecobee to sign in, or pi-ecobee --sign-out to sign out.")
+    now = ask("state") or ask("setting", {"name": "thermostat", "value": True})  # the tab is off until it is wanted
+    if now["busy"]: sys.exit("A sign-in is already going on. Try again in a minute.")
+    if now["signed"]: sys.exit("Already signed in to ecobee. To sign out, type:  pi-ecobee --sign-out")
+    print("Sign in with your ecobee account. The password goes only to ecobee and is not saved.\nNothing shows while you type it.")
+    email = input("Email: ").strip()
+    password = getpass.getpass("Password: ")
+    print("Signing in...")
+    ask("thermostat-login", {"email": email, "password": password})
+    del password
+    now = finished()
+    while now["code"]:
+        if now["note"]: print(now["note"] + ".")
+        code = input("Code from the text message: " if now["code"] == "text" else "Code from your authenticator app: ").replace(" ", "")
+        if len(code) != 6 or not (code.isascii() and code.isdigit()): print("The code has six digits."); continue
+        ask("thermostat-code", {"code": code})
+        now = finished()
+    if not now["signed"]: sys.exit("Not signed in. " + (now["note"] or "Try again") + ".")
+    print(f"Signed in. {now['name']} is on the Thermostat tab.\nTo sign out later, type:  pi-ecobee --sign-out")
+
+try: main()
+except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. You are not signed in.")
+PROGRAM
+chmod 755 "$keys" "$ecobee"
 
 screen=no
 if command -v labwc >/dev/null; then
@@ -2466,5 +2524,5 @@ if [ "$screen" = yes ]; then
 else
   printf '\nThis Pi has no desktop that can show it full screen, so use it from a web browser.\n'
 fi
-printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\n'
+printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\nTo add an ecobee thermostat, type:         pi-ecobee\n'
 # End of command-center
