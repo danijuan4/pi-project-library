@@ -794,7 +794,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.32"  # goes up with every release of this project
+VERSION = "1.33"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1198,6 +1198,9 @@ def use_machine_name(pi, system):
 def look(pi):
     try: result = {"state": ask(pi, "state"), "error": None}
     except Bad as error: result = {"state": None, "error": str(error)}
+    except Exception as error:  # an answer nobody expected, which must not stop the asking
+        result = {"state": None, "error": "Its answer could not be read."}
+        if (seen.get(pi["id"]) or {}).get("error") != result["error"]: print("odd answer:", type(error).__name__, flush=True)  # once, not every time
     with lock:
         if pi in config["pis"]:
             seen[pi["id"]] = result
@@ -1214,7 +1217,10 @@ def watch(pi):
     while True:
         with lock:
             if pi not in config["pis"]: return
-        look(pi)
+        try: look(pi)
+        except Exception as error:  # its watcher goes on
+            print("odd answer:", type(error).__name__, flush=True)
+            time.sleep(60)
         with lock: error = seen.get(pi["id"], {}).get("error") or ""
         time.sleep(60 if error.startswith(("The password", "Too many")) else 2)  # guessing again would only lock this Pi out
 
@@ -1274,7 +1280,7 @@ def move_pi(q):
 
 # What the Settings page can choose. The first choice is what you get until you change it.
 SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "thermostat": (False, True), "cameras": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30), "standby": (0, 1, 5, 15),
-            "theme": ("red", "midnight", "daylight", "blue", "green", "purple", "orange", "gray", "matrix", "space", "aurora", "ocean", "campfire"), "motion": (True, False), "glass": (False, True), "detail": (False, True), "gps": (False, True), "live": ("full", "all"), "layout": ("tabs", "widgets")}
+            "theme": ("red", "midnight", "daylight", "blue", "green", "purple", "orange", "gray", "matrix", "space", "aurora", "ocean", "campfire"), "motion": (True, False), "glass": (False, True), "detail": (False, True), "gps": (False, True), "live": ("full", "all"), "layout": ("tabs", "widgets"), "trends": (True, False), "minutes": (False, True), "record": (True, False)}
 
 def setting(name): return config["settings"].get(name, SETTINGS[name][0])
 
@@ -2550,6 +2556,470 @@ class Pictures(Handler):
 Handler = Pictures  # serve() uses this one
 PAGE_RULES = PAGE_RULES.replace("script-src", "script-src 'self'").replace("img-src", "media-src blob:; img-src")  # the video player and what it plays
 
+# Every reading on the pages, kept for 30 days in one small database on this Pi.
+#   minutes: every minute for 7 days, only with "Extra detail"
+#   fives:   every 5 minutes for 30 days
+#   hours:   every hour for 30 days, made from the fives, so a month opens quickly
+# Each row is the low, average and high of its time. What is not a number is an event: when it changed, and to what.
+# To spare the SD card, new rows wait in memory and are written together every 15 minutes, so a power cut loses 15 minutes at most.
+import ctypes, sqlite3
+HISTORY_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "history.db")
+HISTORY_DAYS = 30
+TIERS = {60: ("minutes", 7), 300: ("fives", HISTORY_DAYS), 3600: ("hours", HISTORY_DAYS)}
+HISTORY_LOOK, HISTORY_COUNT, HISTORY_WRITE = 2, 10, 900  # seconds between looks at states, at numbers, and between writes
+HISTORY_MOST, HISTORY_EACH = 600, 80  # different readings in all, and from one Pi, so an odd one can't take every place
+HISTORY_CHANGES, HISTORY_KEPT = 100, 20000  # changes of one reading: between two writes, and in all
+HISTORY_SIZE, HISTORY_ROOM = 300e6, 300e6  # the log never gets larger than this, and leaves this much of the card free
+CLOCK_SET = "/run/systemd/timesync/synchronized"
+history_lock = threading.RLock()  # "lock" is never taken while holding this one
+history_seats = threading.BoundedSemaphore(2)  # charts being read at once
+history = {"db": None, "ids": {}, "open": {}, "events": [], "state": {}, "changes": {}, "groups": {}, "new": set(), "next": 1, "wrote": -1e9, "small": None, "sure": False, "problem": ""}
+away = {}  # Pi id -> since when it does not answer
+last_up = {}  # Pi id -> how long it had been on at the last look
+ORDER = ("online internet battery chip load memory disk signal in out wall solar left way ms down up lost blocked inside target heat cool humidity doing mode comfort fan "
+         "temp feels wind gusts projects").split()
+
+class Timex(ctypes.Structure):  # the start of struct timex, with room for the rest
+    _fields_ = [("modes", ctypes.c_uint), ("offset", ctypes.c_long), ("freq", ctypes.c_long), ("maxerror", ctypes.c_long), ("rest", ctypes.c_char * 400)]
+
+def time_is_synced():
+    """True when the system says its clock follows the internet. Setting the clock by hand ends that.
+    timedatectl can't be asked, because it refuses a service without a fixed user. This is the check it makes itself."""
+    try:
+        now = Timex()  # with nothing filled in, it only reads
+        return ctypes.CDLL(None).adjtimex(ctypes.byref(now)) >= 0 and now.maxerror < 16000000
+    except (OSError, AttributeError): return False
+
+def clock_is_set():
+    """A Pi without a battery for its clock wakes up in the past, until the internet tells it the time."""
+    return os.path.exists(CLOCK_SET) or time.monotonic() > 600 or time_is_synced()
+
+def plain(text, most=80):
+    """What another Pi sends can hold characters that no file accepts."""
+    return str(text)[:most].encode("utf-8", "replace").decode().replace("\0", "")
+
+said = {}
+def history_say(text):
+    """The same words at most once an hour."""
+    if len(said) > 200: said.clear()
+    if time.monotonic() - said.get(text, -1e9) > 3600: said[text] = time.monotonic(); print("history:", text, flush=True)
+
+def history_now(own=None):
+    """What the pages show now, as (key, name, kind, value). The kind "state" is for words."""
+    rows, now = [], time.time()
+    def add(key, name, kind, value): rows.append((key, name, kind, value))
+    def machine_rows(at, s, devices):
+        add(at + "chip", "Chip temperature", "temp", s.get("chip")); add(at + "load", "Busy", "pct", s.get("load"))
+        add(at + "memory", "Memory", "pct", s.get("memory")); add(at + "disk", "Storage", "pct", s.get("disk"))
+        net = s.get("network") if isinstance(s.get("network"), dict) else {}
+        if net.get("kind") == "wifi": add(at + "signal", "Wi-Fi signal", "dbm", net.get("signal"))
+        add(at + "down", "Receiving", "bps", net.get("down")); add(at + "up", "Sending", "bps", net.get("up"))
+        projects = [p for p in s.get("projects") or [] if isinstance(p, dict)]
+        if projects: add(at + "projects", "Projects", "state", "Stopped: " + ", ".join(str(p.get("name")) for p in projects if not p.get("running")) if any(not p.get("running") for p in projects) else "All running")
+        for d in devices[:60]:
+            if not isinstance(d, dict) or type(d.get("id")) is not int or not 0 <= d["id"] < 10**9: continue
+            key, value, kind = f"{at}d{d['id']}", d.get("value"), str(d.get("kind"))
+            words = {"switch": ("Off", "On"), "contact": ("Closed", "Open"), "motion": ("Quiet", "Moving")}.get(kind)
+            if words: add(key, d.get("name"), "state", None if value is None else words[bool(value)])
+            elif kind in ("temperature", "speed"): add(key, d.get("name"), "temp" if kind == "temperature" else "pct", value)
+    def pi_rows(i, look):
+        s = (look.get("state") or {}).get("system")
+        if s:
+            away.pop(i, None)
+            up = s.get("up") if type(s.get("up")) in (int, float) else 0
+            restarted = up < last_up.get(i, 0); last_up[i] = up
+            add(f"pi.{i}.online", "Online", "state", "Restarted" if restarted else "Online")
+            machine_rows(f"pi.{i}.", s, look["state"].get("devices") or [])
+        elif look.get("error"):  # one missed answer is nothing to write down
+            add(f"pi.{i}.online", "Online", "state", "Offline" if now - away.setdefault(i, now) > 20 else ...)
+    def internet_rows():
+        i = internet_now
+        if i["up"] is not None: add("net.internet", "Internet", "state", "Up" if i["up"] else "Down"); add("net.ms", "Response time", "ms", i["ms"])
+    def ecoflow_rows():
+        e = ecoflow_state() if setting("power") else None
+        if e:
+            r = e["reading"] or {}
+            for key, name, kind, what in (("battery", "Battery", "pct", "battery"), ("in", "Power in", "watts", "in"), ("out", "Power out", "watts", "out"), ("wall", "From the wall", "watts", "wall"), ("solar", "From solar", "watts", "solar"), ("left", "Time left", "minutes", "minutes")):
+                add("power." + key, name, kind, r.get(what))
+            add("power.way", "Battery use", "state", {"charging": "Charging", "discharging": "In use", "idle": "Idle"}.get(r.get("way")))
+    def dish_rows():
+        d = starlink_state()
+        if d:
+            r = d["reading"] or {}
+            add("dish.online", "Starlink", "state", None if not r else "Online" if r["online"] else "Offline")
+            for key, name, kind in (("down", "Receiving", "bps"), ("up", "Sending", "bps"), ("ms", "Response time", "ms"), ("lost", "Lost signals", "pct"), ("blocked", "Blocked view", "pct")): add("dish." + key, name, kind, r.get(key))
+    def heating_rows():
+        h = thermostat_state()
+        if h and h["signed"]:
+            r, at = h["reading"] or {}, heat_key()
+            on = r.get("connected")
+            if at:
+                for key, name, kind in (("inside", "Inside", "temp"), ("target", "Set to", "temp"), ("humidity", "Humidity", "pct")): add(at + key, name, kind, r.get(key) if on else None)
+                if r.get("mode") == "auto": add(at + "heat", "Heat to", "temp", r["heat"]); add(at + "cool", "Cool to", "temp", r["cool"])
+                add(at + "doing", "Heating", "state", {"heating": "Heating", "cooling": "Cooling", "fan": "Fan running", "extra": "Heating, extra", "idle": "Idle"}.get(r.get("doing")) if on else "Not connected" if r else None)
+                add(at + "mode", "Mode", "state", str(r["mode"]).capitalize() if on else None)
+                add(at + "comfort", "Comfort", "state", next((c["name"] for c in r.get("comforts", []) if c["ref"] == r.get("comfort")), None) if on else None)
+                add(at + "fan", "Fan", "state", str(r["fan"]).capitalize() if on and r.get("fan") else None)
+    def weather_rows():
+        w = weather_state()
+        if w["reading"]:
+            for key, name, kind in (("temp", "Outside", "temp"), ("feels", "Feels like", "temp"), ("wind", "Wind", "wind"), ("gusts", "Gusts", "wind"), ("humidity", "Humidity", "pct")): add("weather." + key, name, kind, w["reading"].get(key))
+    def cameras_rows():
+        a = arlo_state()
+        for c in (a or {}).get("cameras", []) if a and a["signed"] else []:
+            add(f"cam.{c['id']}.battery", c["name"] + " battery", "pct", c["battery"])
+            add(f"cam.{c['id']}.state", c["name"], "state", "Switched off" if c["off"] else None if c["online"] is None else "Connected" if c["online"] else "Not connected")
+    with lock: pis = [(p["id"], dict(seen.get(p["id"], {}))) for p in config["pis"]]
+    if own: pis.append((0, own))
+    # Each source on its own, so one that sends something odd does not stop the others.
+    for what, *about in [(machine_rows, "pi.0.", x, []) if i == 0 else (pi_rows, i, x) for i, x in pis] + [(internet_rows,), (ecoflow_rows,), (dish_rows,), (heating_rows,), (weather_rows,), (cameras_rows,)]:
+        try: what(*about)
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError) as error: history_say(f"{what.__name__} {about[0] if about else ''}: {type(error).__name__}")
+    return rows
+
+def heat_key():
+    """Each thermostat has its own history. The page only ever asks for "heat", which is the chosen one."""
+    chosen = re.sub(r"\W", "", str(thermostat.get("id") or ""))[:40]
+    return f"heat-{chosen}." if chosen else None
+
+def stored(key): return (heat_key() or "heat.") + key[5:] if key.startswith("heat.") else key
+
+def history_broken(error): return isinstance(error, sqlite3.DatabaseError) and ("malformed" in str(error) or "not a database" in str(error))
+
+def history_set_aside(db):
+    """A damaged file is kept for a week, in case someone wants to look, and a new one is started."""
+    if history["db"] is not db: return  # someone else found the same damage first
+    history_shut()
+    os.replace(HISTORY_SAVE, HISTORY_SAVE + ".damaged"); os.utime(HISTORY_SAVE + ".damaged")
+    if os.path.exists(HISTORY_SAVE + "-journal"): os.remove(HISTORY_SAVE + "-journal")
+    print("history: the file was damaged and has been set aside", flush=True)
+
+def history_shut():
+    db, history["db"] = history["db"], None
+    if db:
+        try: db.close()
+        except sqlite3.Error: pass
+
+def history_open():
+    with history_lock:
+        try: history_start()
+        except sqlite3.DatabaseError as error:
+            if not history_broken(error): history_shut(); raise  # a full or read-only card; the file itself is fine
+            history_set_aside(history["db"]); history_start()
+
+def history_start():
+    db = history["db"] = sqlite3.connect(HISTORY_SAVE, isolation_level=None, check_same_thread=False, timeout=5)
+    db.execute("ATTACH ':memory:' AS new"); db.execute("PRAGMA temp_store = MEMORY")
+    for name, _ in TIERS.values():
+        for place in ("main", "new"): db.execute(f"CREATE TABLE IF NOT EXISTS {place}.{name} (t INTEGER, s INTEGER, lo REAL, avg REAL, hi REAL, PRIMARY KEY (t, s)) WITHOUT ROWID")
+    db.execute("CREATE TABLE IF NOT EXISTS main.events (s INTEGER, t INTEGER, value TEXT, PRIMARY KEY (s, t)) WITHOUT ROWID")
+    db.execute("CREATE TABLE IF NOT EXISTS main.series (id INTEGER PRIMARY KEY, key TEXT UNIQUE, name TEXT, kind TEXT, seen INTEGER)")
+    ids = {key: (i, name, kind) for i, key, name, kind in db.execute("SELECT id, key, name, kind FROM series")}
+    history.update(ids=ids, open={}, events=[], state={}, small=None, changes={}, groups={}, new=set(), next=max((v[0] for v in ids.values()), default=0) + 1)
+    for key in ids: history["groups"][group_of(key)] = history["groups"].get(group_of(key), 0) + 1
+    # After a power cut, nothing is known from the last thing written until now. Anything later than now came from a wrong clock.
+    now = int(time.time())
+    last = db.execute("SELECT max(t) FROM fives WHERE t <= ?", (now,)).fetchone()[0] or 0
+    for s, t, value in db.execute("SELECT s, max(t), value FROM events WHERE t <= ? GROUP BY s", (now,)).fetchall():
+        if value is not None: db.execute("INSERT OR IGNORE INTO events VALUES (?, ?, NULL)", (s, max(t + 1, last + 300)))
+
+def group_of(key): return ".".join(key.split(".")[:2]) if key.startswith("pi.") else key.split(".")[0]
+
+def reading_id(key, name, kind):
+    """The number of a reading. New ones and new names wait for the next write, like everything else."""
+    name = plain(name or key, 60)
+    known = history["ids"].get(key)
+    if known and known[1:] == (name, kind): return known[0]
+    if not known:
+        group = group_of(key)
+        if len(history["ids"]) >= HISTORY_MOST or history["groups"].get(group, 0) >= HISTORY_EACH or not re.fullmatch(r"[\w.-]{1,80}", key, re.A): return None
+        history["groups"][group] = history["groups"].get(group, 0) + 1
+        i, history["next"] = history["next"], history["next"] + 1
+    else: i = known[0]
+    history["ids"][key] = (i, name, kind); history["new"].add(key)
+    return i
+
+def history_add(rows, now, numbers=True):
+    """Counts one look at everything. States are written down only when they change."""
+    with history_lock:
+        for step in TIERS:
+            if step == 3600 or step == 60 and not setting("minutes"): history["open"].pop(step, None) if step == 60 else None; continue
+            box = history["open"].get(step)
+            if not box or box["t"] != now // step * step:
+                if box: put_open(step, box)
+                history["open"][step] = {"t": now // step * step, "rows": {}}
+        for key, name, kind, value in rows:
+            if kind == "state":
+                if value is ...: continue  # not sure yet, so it stays as it was
+                i = reading_id(key, name, kind)
+                value = None if value is None else plain(value)
+                if i is None or history["state"].get(i) == value: continue
+                n = history["changes"][i] = history["changes"].get(i, 0) + 1
+                if n > HISTORY_CHANGES: continue  # it changes all the time, so the rest waits for the next write
+                history["state"][i] = value
+                history["events"].append((i, now, value))
+            elif numbers and type(value) in (int, float) and abs(value) < 1e13:  # also leaves out what is no number
+                i = reading_id(key, name, kind)
+                if i is None: continue
+                for box in history["open"].values():
+                    r = box["rows"].get(i)
+                    if r: r[0] = min(r[0], value); r[1] += value; r[2] += 1; r[3] = max(r[3], value)
+                    else: box["rows"][i] = [value, value, 1, value]
+        # What is no longer there, such as a removed device or a tab that was switched off, is not known from now on.
+        there = {history["ids"][r[0]][0] for r in rows if r[2] == "state" and r[0] in history["ids"]}
+        for i, value in history["state"].items():
+            if value is not None and i not in there: history["state"][i] = None; history["events"].append((i, now, None))
+
+def put_open(step, box):
+    short = lambda v: float(f"{v:.6g}")
+    history["db"].executemany(f"INSERT OR REPLACE INTO new.{TIERS[step][0]} VALUES (?, ?, ?, ?, ?)",
+        [(box["t"], i, *((None, short(total / n), None) if lo == hi else (short(lo), short(total / n), short(hi)))) for i, (lo, total, n, hi) in box["rows"].items()])
+
+def history_write(everything=False):
+    """Moves what waits in memory to the card in one go, and drops what is too old."""
+    with history_lock:
+        db, now = history["db"], int(time.time())
+        if everything:
+            for step, box in history["open"].items(): put_open(step, box)
+            history["open"].clear()
+        try:
+            if shutil.disk_usage(os.path.dirname(os.path.abspath(HISTORY_SAVE))).free < HISTORY_ROOM: raise OSError("the storage is almost full")
+            gone = history_save(db, now)
+        except Exception as error:
+            if db.in_transaction: db.execute("ROLLBACK")
+            history["wrote"] = time.monotonic()
+            if history_broken(error): history_set_aside(db); history_start(); return
+            history["problem"] = "Nothing is being added now, because the storage on this Pi is almost full." if isinstance(error, OSError) or "full" in str(error) else "The history could not be written. It tries again every 15 minutes."
+            history_say(f"not written: {error}")
+            for name, _ in TIERS.values(): db.execute(f"DELETE FROM new.{name} WHERE t < ? OR t > ?", (now - 86400, now + 3600))  # a full card must not fill the memory too
+            history["events"] = history["events"][-5000:]
+        else:
+            history["problem"] = ""
+            for step, (name, _) in TIERS.items():
+                box = history["open"].get(step)
+                db.execute(f"DELETE FROM new.{name} WHERE t <> ?", (box["t"] if box else -1,))
+            history["events"], history["new"] = [], set()
+            if gone:
+                history["ids"] = {k: v for k, v in history["ids"].items() if v[0] not in gone}
+                history["groups"] = {}
+                for key in history["ids"]: history["groups"][group_of(key)] = history["groups"].get(group_of(key), 0) + 1
+        history["changes"] = {}
+        history["wrote"] = time.monotonic()
+        old = HISTORY_SAVE + ".damaged"
+        if os.path.exists(old) and now - os.path.getmtime(old) > 7 * 86400: os.remove(old)
+
+def history_save(db, now):
+    db.execute("BEGIN IMMEDIATE")
+    for key in history["new"]: i, name, kind = history["ids"][key]; db.execute("INSERT INTO series VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, kind = excluded.kind", (i, key, name, kind, now))
+    for step, (name, days) in TIERS.items():
+        box = history["open"].get(step)
+        if step != 3600: db.execute(f"INSERT OR IGNORE INTO main.{name} SELECT * FROM new.{name} WHERE t <> ?", (box["t"] if box else -1,))
+    newest = db.execute("SELECT max(t) FROM main.hours WHERE t <= ?", (now,)).fetchone()[0] or 0
+    db.execute("INSERT OR REPLACE INTO main.hours SELECT t / 3600 * 3600 AS h, s, min(coalesce(lo, avg)), avg(avg), max(coalesce(hi, avg)) FROM main.fives WHERE t >= ? AND t <= ? GROUP BY h, s", (newest, now))
+    db.executemany("INSERT OR REPLACE INTO main.events VALUES (?, ?, ?)", history["events"])
+    for i in {e[0] for e in history["events"]}: db.execute("DELETE FROM main.events WHERE s = :s AND t < (SELECT t FROM main.events WHERE s = :s ORDER BY t DESC LIMIT 1 OFFSET :kept)", {"s": i, "kept": HISTORY_KEPT})
+    if history["sure"]:  # written while the clock was ahead
+        for name in ("minutes", "fives", "hours", "events"): db.execute(f"DELETE FROM main.{name} WHERE t > ?", (now + 3600,))
+    # A wrong clock must not empty the log, so old rows only go while the system says its clock is right. The size limit works without that.
+    gone = []
+    if history["sure"]:
+        for name, days in TIERS.values(): db.execute(f"DELETE FROM main.{name} WHERE t < ?", (now - days * 86400 - 3600,))
+        # The last change before the 30 days stays, because it says how things were when they began.
+        db.execute("DELETE FROM main.events WHERE t < :old AND t < (SELECT max(t) FROM main.events AS e WHERE e.s = events.s AND e.t <= :old)", {"old": now - HISTORY_DAYS * 86400})
+        gone = [i for i, in db.execute("SELECT id FROM series WHERE seen < ?", (now - HISTORY_DAYS * 86400,))]
+    here = {r[0] for r in db.execute("SELECT DISTINCT s FROM main.fives WHERE t >= ? AND t <= ?", (now - 1200, now))} | {i for i, v in history["state"].items() if v is not None}
+    gone = [i for i in gone if i not in here]
+    db.executemany("UPDATE series SET seen = ? WHERE id = ?", [(now, i) for i in here])
+    for i in gone: db.execute("DELETE FROM main.events WHERE s = ?", (i,)); db.execute("DELETE FROM series WHERE id = ?", (i,))
+    # Too large: the oldest day goes, and first that of every minute.
+    pages, free, size = (db.execute(f"PRAGMA main.{what}").fetchone()[0] for what in ("page_count", "freelist_count", "page_size"))
+    if (pages - free) * size > HISTORY_SIZE:
+        for name in ("minutes", "fives"):
+            first = db.execute(f"SELECT min(t) FROM main.{name}").fetchone()[0]
+            if first is not None and first < now - 86400:
+                db.execute(f"DELETE FROM main.{name} WHERE t < ?", (first + 86400,))
+                if name == "fives":
+                    db.execute("DELETE FROM main.hours WHERE t < ?", (first + 86400,)); db.execute("DELETE FROM main.events WHERE t < :old AND t < (SELECT max(t) FROM main.events AS e WHERE e.s = events.s AND e.t <= :old)", {"old": first + 86400})
+                break
+    db.execute("COMMIT")
+    return gone
+
+def erase_history(q):
+    """Removes the whole log from the card. It starts again at once, unless it is switched off."""
+    with history_lock:
+        try:
+            history_shut()
+            for end in ("", "-journal", ".damaged"):
+                if os.path.exists(HISTORY_SAVE + end): os.remove(HISTORY_SAVE + end)
+            history["problem"] = ""
+            history_start()
+        except (OSError, sqlite3.Error): raise Bad("The history could not be erased. Is the storage full?")
+
+def watch_history():
+    while not clock_is_set(): time.sleep(5)
+    counted, start, held, checked, own, db = -1e9, time.time() - time.monotonic(), None, -1e9, None, None
+    began = time.monotonic()
+    while True:
+        try:
+            db = history["db"]
+            if not db: history_open(); history["wrote"] = time.monotonic(); db = history["db"]
+            # The clock jumped, or is behind what is already written. Wait until the internet confirms it, or it runs for an hour.
+            moved = time.time() - time.monotonic() - start
+            with history_lock: newest = history["db"].execute("SELECT max(t) FROM main.fives").fetchone()[0] or 0
+            if time.monotonic() - checked > 600 or abs(moved) > 120 or held: history["sure"], checked = time_is_synced(), time.monotonic()
+            if abs(moved) > 120 or newest > time.time() + 600 and not history["sure"] and held is None:
+                start += moved
+                held = time.monotonic()
+            if held is not None and (history["sure"] or time.monotonic() - held > 3600): held = False
+            if held: time.sleep(10); continue
+            if not setting("record"):
+                with history_lock:
+                    if history["state"] or history["open"]: history_forget(); history_write(True)
+                if time.monotonic() - history["wrote"] >= HISTORY_WRITE: history_write()  # what is there still gets old
+                time.sleep(HISTORY_LOOK); continue
+            due = time.monotonic() - counted >= HISTORY_COUNT
+            if due: counted = time.monotonic()
+            with lock: looks = [seen.get(p["id"]) for p in config["pis"]]
+            # Its own readings, unless it is in the list and already counted there. Right after a start, that is not known yet.
+            early = None in looks and time.monotonic() - began < 30
+            if due: own = None if early or machine() and machine() in [((x.get("state") or {}).get("system") or {}).get("id") for x in looks if x] else system()
+            history_add(history_now(own), int(time.time()), due)
+            waited = time.monotonic() - history["wrote"]
+            # An update first saves a copy of this program's files, and they must not change under it.
+            if waited >= HISTORY_WRITE and ((app_status() or {}).get("state") != "running" or waited > 2 * HISTORY_WRITE): history_write()
+        except Exception as error:
+            history_say(f"{type(error).__name__} {error}")
+            with history_lock:
+                if db and history_broken(error): history_set_aside(db)
+            time.sleep(30)
+        time.sleep(HISTORY_LOOK)
+
+def history_forget():
+    """From now on nothing is known."""
+    now = int(time.time())
+    history["events"] += [(i, now, None) for i, value in history["state"].items() if value is not None]
+    history["state"] = {}
+
+def history_close():
+    """A normal stop writes everything down first."""
+    if not history_lock.acquire(timeout=10): return
+    try:
+        if not history["db"]: return
+        history_forget(); history_write(True); history_shut()
+    except Exception as error: print("history:", type(error).__name__, error, flush=True)
+    finally: history_lock.release()
+
+def history_rows(keys, a, b, step):
+    """The low, average and high for each step of time, from the smallest table that has them."""
+    db, ids = history["db"], {history["ids"][stored(k)][0]: k for k in keys if stored(k) in history["ids"]}
+    for size, box in history["open"].items(): put_open(size, box)
+    if step >= 3600:
+        until = db.execute("SELECT max(t) FROM main.hours WHERE t <= ?", (int(time.time()),)).fetchone()[0] or 0  # the last one may not be complete
+        parts = [("main.hours", a, min(b, until)), ("main.fives", max(a, until), b), ("new.fives", a, b)]
+    else: parts = [(f"{place}.{TIERS[60 if step < 300 else 300][0]}", a, b) for place in ("main", "new")]
+    marks = ",".join(map(str, ids))  # numbers from the database itself
+    query = " UNION ALL ".join(f"SELECT t, s, lo, avg, hi FROM {table} WHERE t >= {int(x)} AND t < {int(y)} AND s IN ({marks})" for table, x, y in parts)
+    out = {k: [] for k in ids.values()}
+    short = lambda v: float(f"{v:.5g}")
+    for t, s, lo, avg, hi in db.execute(f"SELECT t / {step} * {step} AS x, s, min(coalesce(lo, avg)), avg(avg), max(coalesce(hi, avg)) FROM ({query}) GROUP BY x, s ORDER BY x") if ids else ():
+        out[ids[s]].append([t, short(lo), short(avg), short(hi)])
+    return out
+
+def history_events(key, a, b):
+    i = history["ids"][stored(key)][0]
+    rows = history["db"].execute("SELECT t, value FROM events WHERE s = ? AND t < ? AND t >= coalesce((SELECT max(t) FROM events WHERE s = ? AND t <= ?), 0) ORDER BY t", (i, b, i, a)).fetchall()
+    rows += [(t, v) for s, t, v in history["events"] if s == i and t < b]
+    old = [r for r in rows if r[0] <= a]
+    rows = old[-1:] + [r for r in rows if r[0] > a]
+    out = []
+    for at, (t, value) in enumerate(rows):
+        # Installing an update restarts this program. That moment is no gap.
+        if value is None and out and at + 1 < len(rows) and rows[at + 1][0] - t < 180 and rows[at + 1][1] == out[-1][1]: continue
+        if out and out[-1][1] == value: continue
+        out.append([t, value])
+    if len(out) > 2000:  # a busy motion sensor: leave out what is too short to see
+        least = (b - a) / 1000
+        out = [e for at, e in enumerate(out) if at + 1 == len(out) or out[at + 1][0] - e[0] >= least]
+        out = [e for at, e in enumerate(out) if not at or out[at - 1][1] != e[1]]
+    return out
+
+def history_known():
+    """The readings that belong to what is on the pages, in the order they are shown."""
+    with lock: groups = {f"pi.{p['id']}" for p in config["pis"]} | {"pi.0"}
+    heat = (heat_key() or " ")[:-1]
+    with history_lock: known = list(history["ids"].items())
+    out = []
+    for key, (i, name, kind) in known:
+        group, _, last = key.rpartition(".")
+        if key.startswith("heat-"):
+            if group != heat: continue
+            key = "heat." + last
+        if group.startswith("pi.") and group not in groups: continue
+        tab = {"power": "power", "dish": "starlink", "heat": "thermostat", "cam": "cameras"}.get(re.split(r"[.-]", key)[0])
+        if tab and not setting(tab): continue
+        rank = ORDER.index(last) if last in ORDER else 100 + int(last[1:]) if re.fullmatch(r"d\d{1,9}", last) else 99
+        out.append((group, rank, key, i, name, kind))
+    return sorted(out)
+
+def history_small():
+    """The last 24 hours of everything, for the small charts."""
+    known = history_known()
+    now = int(time.time())
+    with history_lock:
+        if not history["db"]: return {"series": None}
+        if history["small"] and 0 <= now - history["small"]["now"] < 60 and history["small"]["keys"] == [k[2:] for k in known]: return {k: v for k, v in history["small"].items() if k != "keys"}
+        step = 1800
+        start = (now - 86400) // step * step + step
+        numbers = history_rows([k[2] for k in known if k[5] != "state"], start, now + 1, step)
+        latest = history_rows([k[2] for k in known if k[5] != "state"], now - 900, now + 1, 300)
+        series = {}
+        for _, _, key, i, name, kind in known:
+            one = series[key] = {"name": name, "kind": kind}
+            if kind == "state": one["last"] = history["state"].get(i); continue
+            slots = [None] * 48
+            for t, _, avg, _ in numbers.get(key, []):
+                if 0 <= (t - start) // step < 48: slots[(t - start) // step] = avg
+            one.update(v=slots, last=latest[key][-1][2] if latest.get(key) else None)
+        since = history["db"].execute("SELECT min(t) FROM fives").fetchone()[0]
+        history["small"] = {"now": now, "from": start, "step": step, "series": series, "since": since, "problem": history["problem"], "keys": [k[2:] for k in known]}
+        return {k: v for k, v in history["small"].items() if k != "keys"}
+
+def history_part(a, b, most, keys):
+    allowed = {k[2]: k[5] for k in history_known()}
+    keys = [k for k in dict.fromkeys(keys) if k in allowed]
+    now = int(time.time())
+    with history_lock:
+        db = history["db"]
+        if not db: return {"series": None}
+        for size, box in history["open"].items(): put_open(size, box)
+        def times(name, size): return {t for place in ("main", "new") for t, in db.execute(f"SELECT DISTINCT t / {size} * {size} FROM {place}.{name} WHERE t >= ? AND t < ?", (a, b))}
+        def has_minutes():  # for all of this time, or the chart would have holes
+            minutes = times("minutes", 300)
+            return bool(minutes) and not times("fives", 300) - minutes
+        step = next((s for s in (60, 300, 900, 1800, 3600, 7200, 14400, 21600) if (b - a) / s <= most and (s > 60 or has_minutes())), 21600)
+        numbers = history_rows([k for k in keys if allowed[k] != "state"], a, b, step)
+        return {"now": now, "step": step, "series": {k: {"events": history_events(k, a, b)} if allowed[k] == "state" else {"points": numbers.get(k, [])} for k in keys}}
+
+class Charts(Handler):
+    """The page's usual server, with the history behind the same sign-in."""
+    def do_GET(self):
+        if self.path != "/history" and not self.path.startswith("/history/"): return super().do_GET()
+        if not self.allowed(): return
+        part = re.fullmatch(r"/history/(\d{9,10})/(\d{9,10})/(\d{2,3})/([\w.,-]{1,4000})", self.path, re.A)
+        if part and not (600 <= int(part[2]) - int(part[1]) <= 32 * 86400 and 10 <= int(part[3]) <= 800): part = None
+        if not part and self.path != "/history": return self.reply(404, "text/plain", b"Not found")
+        if not history_seats.acquire(timeout=5): return self.json(503, {"error": "Busy. Try again in a moment."})
+        db = history["db"]
+        try: answer = 200, history_part(int(part[1]), int(part[2]), int(part[3]), part[4].split(",")[:100]) if part else history_small()
+        except Exception as error:
+            history_say(f"not read: {error}")
+            with history_lock:
+                if db and history["db"] is db and history_broken(error): history_set_aside(db); history_start()
+            answer = 500, {"error": "The history could not be read."}
+        finally: history_seats.release()
+        self.json(*answer)
+Handler = Charts  # serve() uses this one
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -2794,7 +3264,7 @@ html:not(.fit) .themes .btn{padding:10px 12px}[data-theme=midnight]{--link:#4ba3
  html:not(.fit,.widgets) header{gap:12px 10px}html:not(.fit,.widgets) #time{font-size:32px}html:not(.fit,.widgets) #weather{max-width:calc(100vw - 260px);padding:8px 12px;font-size:15px}html:not(.fit,.widgets) #tabs{margin:0 -18px;padding:0 18px;width:100vw;flex-basis:100vw;background:none;border-radius:0;gap:8px}html:not(.fit) #tabs button{flex:none;border-radius:22px;background:var(--tile);white-space:nowrap}html:not(.fit) #tabs button[aria-selected=true]{background:var(--act);color:var(--on)}}
 svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}svg .f{fill:currentColor}
 .ic{display:inline-grid;place-items:center;flex:none;--c:#8e8e93}.ic svg{width:100%;height:100%}
-.ic-pis{--c:#ff4f74}.ic-power{--c:#34c759}.ic-network,.ic-wifi{--c:#2f8fff}.ic-starlink,.ic-main{--c:#7471ff}.ic-thermostat,.ic-screen{--c:#ff9500}.ic-weather{--c:#35aee8}.ic-theme{--c:#bf5af2}.ic-units{--c:#ff5147}
+.ic-pis{--c:#ff4f74}.ic-power{--c:#34c759}.ic-network,.ic-wifi{--c:#2f8fff}.ic-starlink,.ic-main{--c:#7471ff}.ic-thermostat,.ic-screen{--c:#ff9500}.ic-weather{--c:#35aee8}.ic-theme{--c:#bf5af2}.ic-units{--c:#ff5147}.ic-history{--c:#30b0c7}
 .card .name .ic{width:1.25em;height:1.25em;margin-right:.4em;vertical-align:-.24em;color:var(--c)}.over-film .name .ic{color:#fff}
 .item .ic{width:30px;height:30px;padding:5px;border-radius:8px;background:var(--c);color:#fff}.item b{font-weight:600}.fit .item{gap:8px;padding:6px 10px}.fit .item b{font-size:16px;letter-spacing:-.02em}.fit .item .stat{font-size:14px}.three:has(>:nth-child(2):last-child){grid-template-columns:1fr 1fr}.always.always{width:62px!important;font-size:14px;line-height:1.15}@media(orientation:landscape) and (min-width:601px){html:not(.fit) #cards.n7>#card-cameras{grid-column:span 2}}
 .sky-ic{position:absolute;right:min(14px,6cqw);top:min(12px,7cqh);width:min(40cqh,26cqw,84px);height:min(40cqh,26cqw,84px)}.card .sky-ic svg,.days .sky-ic svg{width:100%;height:100%}.sun{fill:#ffc21a;stroke:#ffc21a}.puff{fill:#b9cbe0;stroke:#b9cbe0}.drops{stroke:#4aa8ff}.flakes{stroke:#8fd0ff}.zap{fill:#ffc21a;stroke:none}.moon{fill:#c9cdf2;stroke:none}[data-theme=daylight] .puff{fill:#93a7be;stroke:#93a7be}
@@ -2820,6 +3290,26 @@ html:not(.fit) .grid.opts{gap:0;grid-template-columns:1fr;margin:12px 0;backgrou
 .glass{--edge:#ffffff24;--glass:#2c2c405c;--fill:#ffffff1f}.glass:not([data-theme=daylight]){--soft:#d3d3df;--bad:#ff9d9d;--hotter:#ffb07a}.glass:is([data-theme=gray],[data-theme=ocean],[data-theme=green]){--glass:#0c14187a}.glass[data-theme=daylight]{--soft:#4c4c55;--glass:#ffffffc7;--edge:#ffffffb3;--fill:#00000012}
 .glass :is(.tile:not([aria-pressed=true],.alert),.box,#everyone:not(:has(>.acts:only-child)),#list .row),.glass.fit .item,.glass.fit .themes .btn:not([aria-pressed=true]),html.glass:not(.fit) :is(.menu,.grid.opts){background:var(--glass);-webkit-backdrop-filter:blur(22px) saturate(1.5) brightness(var(--dim,.78));backdrop-filter:blur(22px) saturate(1.5) brightness(var(--dim,.78));box-shadow:inset 0 0 0 1px var(--edge),inset 0 1px 0 #ffffff30,0 8px 24px #0002}
 .glass .btn:not(.go,.sure,[aria-pressed=true],#home,#up,.item,.seg .btn,.on .btn,.done){background:#ffffff26}.glass[data-theme=daylight] .btn:not(.go,.sure,[aria-pressed=true],#home,#up,.item,.seg .btn,.on .btn,.done){background:#ffffffa6}.glass[data-theme=space]{--glass:#14143699}.glass header{background:none}.glass:not(.fit) header{background:var(--glass);-webkit-backdrop-filter:blur(24px) saturate(1.6);backdrop-filter:blur(24px) saturate(1.6)}.glass :is(#sheet form,#pad>div){background:var(--tile)}
+/* Charts. One line takes the theme's own color. Two or more take fixed ones, in this order, checked for color blindness on every theme. */
+:root,[data-theme]{--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263}[data-theme=daylight]{--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647}
+.trend{display:block;width:100%;height:100%;overflow:visible;stroke:none}.trend path{vector-effect:non-scaling-stroke}.trend .l,.plot .l{fill:none;stroke:var(--c,var(--link));stroke-width:2}.trend .a,.plot .a{fill:var(--c,var(--link));opacity:.13;stroke:none}
+.card>.trend{position:absolute;left:0;right:0;bottom:0;height:56%;-webkit-mask:linear-gradient(#000 38%,#0005 72%);mask:linear-gradient(#000 38%,#0005 72%)}.card>.trend .l{opacity:.6}.card>.trend:has(.own){left:35%;right:auto;width:35%;height:44%;bottom:9%;-webkit-mask:none;mask:none}.card>.trend .own .l{opacity:1}.card>.trend .a{opacity:.13}.pair>.mine::before{content:"";display:inline-block;width:.6em;height:.6em;border-radius:50%;background:var(--c);margin-right:.45em}
+#charts .btn:disabled{opacity:.4}.withline{display:flex;align-items:center;gap:12px}.withline>.big{flex:none;max-width:100%}.withline>i{flex:1 1 0;height:1em;font-size:30px;min-width:0;overflow:hidden;padding:2px 0}.withline>i .trend{overflow:visible}.withline>i .l{opacity:.8}
+.dig{cursor:pointer}.tile.dig{transition:transform .16s}.tile.dig:active{transform:scale(.975)}.meters .dig::after{order:9}
+.dig-in{margin-left:auto}.dig-in,.charts-in{display:inline-flex;align-items:center;gap:6px}.dig-in svg,.charts-in svg{width:1.15em;height:1.15em}
+#charts{display:flow-root}.where{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin:12px 0 10px}.where>div:first-child{display:flex;align-items:center;gap:4px;flex:1 1 auto}.where h2{font-size:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.where .up{background:none;color:var(--link,var(--ink));padding-left:2px;white-space:nowrap;flex:none}.where .seg{display:flex}.where .seg .btn{min-height:40px;padding:4px 14px;white-space:nowrap}.where .btn[aria-pressed=true]{background:var(--act);color:var(--on)}.where .stat,.where>.btn{white-space:nowrap}
+.fit .where{margin:4px 0 6px;flex-wrap:nowrap}.fit .where h2{font-size:20px}
+.many{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px}.fit .many.grid.grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:8px}button.chart{justify-content:flex-start;gap:6px;width:100%}button.chart .top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}button.chart .top b{font-size:24px;letter-spacing:-.02em;white-space:nowrap}button.chart .pic{height:74px;margin:4px 0 2px}.fit button.chart .pic{height:56px}button.chart .pic.strip{height:30px;margin:10px 0}button.chart .ends{display:flex;justify-content:space-between;gap:8px;font-size:14px;color:var(--soft);white-space:nowrap}button.chart .ends span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}.fit button.chart .pic:not(.strip)+.ends span:first-child{display:none}
+.strip{display:flex;border-radius:6px;overflow:hidden;background:var(--fill)}.strip i{display:block;height:100%;flex:none;box-shadow:inset 1px 0 0 var(--tile)}
+.sums{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 10px}.sums .tile{min-height:0;padding:10px 14px;gap:1px}.sums .tile b{font-size:24px;letter-spacing:-.02em;white-space:nowrap}.sums .tile span{font-size:15px}@media(max-width:600px){.sums{grid-template-columns:1fr 1fr;gap:8px}}
+.fit .sums{gap:8px;margin-bottom:8px}.fit .sums .tile{flex-direction:row;flex-wrap:wrap;justify-content:flex-start;align-items:baseline;padding:6px 12px;gap:0 8px;min-height:0}.fit .sums .tile b{font-size:20px}.fit .sums .tile .stat{font-size:13px}
+.sheet{gap:8px;padding:12px 14px;justify-content:flex-start;min-height:0;margin-bottom:12px}.read{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;min-height:44px;font-size:16px}.read>.btn{margin-left:auto}.read b{white-space:nowrap}.key{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}.key::before{content:"";width:16px;height:3px;border-radius:2px;background:var(--c,var(--link))}.key.block::before{width:12px;height:12px;border-radius:3px}
+.plot{position:relative;height:clamp(230px,44vh,430px);touch-action:pan-y;cursor:crosshair;outline-offset:4px}.plot svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;stroke:none}.plot text{font-size:13px;fill:var(--soft);font-variant-numeric:tabular-nums;letter-spacing:0}.plot .g{stroke:var(--line);stroke-width:1}.plot .lim{stroke:var(--soft);stroke-width:1.5;stroke-dasharray:6 4}.plot .x{stroke:var(--ink);stroke-width:1;opacity:.6}.plot .d{fill:var(--c,var(--link));stroke:var(--tile);stroke-width:2}.plot .a{opacity:.2}
+.bars{height:30px}.sheet h3{margin:0;font-size:17px;font-weight:600}
+.hours{position:relative;height:300px;cursor:pointer;touch-action:pan-y}.ramp{display:inline-block;width:110px;height:10px;border-radius:5px}
+table.days-by{width:100%;border-collapse:collapse;font-size:16px;font-variant-numeric:tabular-nums}.days-by th{font-weight:500;color:var(--soft);text-align:right;padding:4px 6px}.days-by td{white-space:nowrap;text-align:right;padding:9px 6px;border-top:1px solid var(--line)}.days-by :is(th,td):first-child{text-align:left}.days-by tbody tr{cursor:pointer}.days-by button{all:unset;cursor:pointer}.days-by button:focus-visible{outline:3px solid var(--ink)}.span{position:relative;display:block;height:8px;border-radius:4px;background:var(--fill);min-width:60px}.span i{position:absolute;top:0;bottom:0;border-radius:4px;background:var(--link)}
+.fit #charts.one{display:flex;flex-direction:column;height:100%}.fit .one .sheet{flex:1;min-height:0;margin:0;padding:6px 12px 8px;gap:4px}.fit .one :is(.plot,.hours){flex:1;height:auto;min-height:0}.fit .one .bars{height:18px;flex:none}.fit .read{min-height:var(--tap);flex-wrap:nowrap;overflow:hidden;white-space:nowrap;font-size:15px}.fit .one .grow{flex:1;overflow:hidden}@media(max-height:400px){.fit .one .sums,.fit .one .bars.strip{display:none}.fit .where h2{font-size:17px}.fit .where .seg .btn{font-size:14px;min-height:38px;padding:2px 8px}.fit .where>.btn{font-size:14px;padding:2px 10px}.fit .where .seg{width:auto}.fit .where{flex-wrap:nowrap;gap:6px}.fit .one .sheet{padding:2px 10px 6px}}
+@media(max-width:600px){.fit .where{flex-wrap:wrap}.where .seg{width:100%}.where .seg .btn{flex:1;padding:4px 6px}.days-by .wide{display:none}html:not(.fit) .steps.heat{grid-template-columns:42px 1fr 42px;gap:2px}html:not(.fit) .steps.heat .btn{padding:0}html:not(.fit) .steps.heat .big{font-size:24px}.pi>.dig-in{order:1}.pi>.dig-in~.stat,.pi:has(>.dig-in)>:is(.stat,.hot){order:2}.sheet .days-by{font-size:15px}.ramp{width:64px}.read{gap:4px 10px}}
 </style><script>
 // The last theme goes on before anything shows, because Safari picks the color of its own bar from the top of the page as it opens.
 const wear=(t,glass)=>{document.documentElement.dataset.theme=t;document.documentElement.classList.toggle("glass",!!glass);document.querySelector("meta[name=theme-color]").content=(e=>(e.getPropertyValue("--bar")||e.getPropertyValue("--bg")).trim())(getComputedStyle(document.documentElement))};
@@ -2831,6 +3321,7 @@ let opened="red",glassy=false;try{opened=localStorage.theme||"red";glassy=localS
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
 <div id="view-thermostat" class="view" role="tabpanel" aria-labelledby="tab-thermostat" hidden><div id="thermostat"></div></div>
 <div id="view-cameras" class="view" role="tabpanel" aria-labelledby="tab-cameras" hidden><div id="cameras"></div></div>
+<div id="view-charts" class="view" role="region" aria-label="Charts" hidden><div id="charts"></div></div>
 <div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
 <nav id="crumb" aria-label="Settings" hidden><button class="btn" id="up"></button><h2 id="topic"></h2></nav>
 <div id="view-settings" class="view" role="region" aria-label="Settings" hidden><div class="area" id="area-menu"></div><div class="area" id="area-pis" hidden><div id="list"></div><div class="acts" style="margin:14px 4px"><button class="btn" id="add">Add A Pi</button><button class="btn" id="name-pis">Rename Tab</button></div></div><div class="area" id="area-wifi" hidden></div><div class="area" id="area-screen" hidden><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></div><div class="area" id="area-page" hidden></div></div>
@@ -2839,7 +3330,7 @@ let opened="red",glassy=false;try{opened=localStorage.theme||"red";glassy=localS
 "use strict";
 // Our own icons, all on a 24 by 24 grid. They are drawn here, so a Pi needs no icon font.
 const ICONS={pis:'<rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9.5 2.5V6m5-3.5V6m-5 12v3.5m5-3.5v3.5M2.5 9.5H6m-3.5 5H6m12-5h3.5m-3.5 5h3.5"/>',power:'<path class="f" d="M13 2.5 5.5 13.5h5L10 21.5l8-11.5h-5.5z"/>',network:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',starlink:'<path class="f" d="M4 10a8 8 0 0 0 10 10z"/><path d="m9 15 4-4m1-5a5 5 0 0 1 4 4M14 2.5a8.5 8.5 0 0 1 7.5 7.5"/>',thermostat:'<path d="M9.5 5a2.5 2.5 0 0 1 5 0v8.6a4.3 4.3 0 1 1-5 0z"/><path d="M12 9v8"/>',cameras:'<rect class="f" x="2.5" y="6.5" width="13" height="11" rx="3"/><path class="f" d="m18 11 3.5-2.5v7L18 13z"/>',
- weather:'<path class="f" d="M7 18.5a4 4 0 0 1-.5-8A5.5 5.5 0 0 1 17 9.6a4.5 4.5 0 0 1-.5 8.9z"/>',main:'<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',wifi:'<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M6 13.2a8.5 8.5 0 0 1 12 0M9.3 16.6a3.9 3.9 0 0 1 5.4 0"/><path d="M12 19.8v.01"/>',screen:'<circle class="f" cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/>',theme:'<path class="f" d="M12 3.5s6 6.3 6 10.3a6 6 0 0 1-12 0c0-4 6-10.3 6-10.3z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',units:'<circle cx="6.5" cy="7" r="2.5"/><path d="M20 9.5a5 5 0 1 0 0 6.5"/>'};
+ weather:'<path class="f" d="M7 18.5a4 4 0 0 1-.5-8A5.5 5.5 0 0 1 17 9.6a4.5 4.5 0 0 1-.5 8.9z"/>',main:'<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',wifi:'<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M6 13.2a8.5 8.5 0 0 1 12 0M9.3 16.6a3.9 3.9 0 0 1 5.4 0"/><path d="M12 19.8v.01"/>',screen:'<circle class="f" cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/>',history:'<path d="M3.5 3.5v17h17"/><path d="m7 15 4-4.500 3 2.500 5.500-7"/>',theme:'<path class="f" d="M12 3.5s6 6.3 6 10.3a6 6 0 0 1-12 0c0-4 6-10.3 6-10.3z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',units:'<circle cx="6.5" cy="7" r="2.5"/><path d="M20 9.5a5 5 0 1 0 0 6.5"/>'};
 const drawing=inside=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+inside+"</svg>",icon=k=>el("span",{className:"ic ic-"+k,innerHTML:drawing(ICONS[k]||ICONS.main)});
 const PUFF='<path class="puff" d="M7.5 18a3.6 3.6 0 0 1-.4-7.2 5 5 0 0 1 9.5-.9A4.1 4.1 0 0 1 16.3 18z"/>',HIGH='<path class="puff" d="M7.5 14.5a3.4 3.4 0 0 1-.4-6.8 5 5 0 0 1 9.5-.9 3.9 3.9 0 0 1-.3 7.7z"/>';
 function skyIcon(words){const w=(words||"").toLowerCase(),is=x=>x.test(w),sun='<circle class="sun" cx="12" cy="12" r="4.5"/><path class="sun" d="M12 2.5v1.8m0 15.4v1.8M2.5 12h1.8m15.4 0h1.8M5.3 5.3l1.3 1.3m10.8 10.8 1.3 1.3m0-13.4-1.3 1.3M6.6 17.4l-1.3 1.3"/>';
@@ -2859,7 +3350,7 @@ const up=s=>s>=172800?Math.floor(s/86400)+" days":s>=7200?Math.floor(s/3600)+" h
 function tile(pi,d,u){const v=d.value,set=value=>call("set",{pi:pi.id,id:d.id,value}),name=el("span",{textContent:d.name});
  if(d.kind=="switch"){const b=el("button",{className:"tile",onclick:()=>set(v?0:100)},name,el("span",{className:"big",textContent:v==null?"--":v?"On":"Off"}));b.setAttribute("aria-pressed",!!v);return b}
  if(d.kind=="speed"){const step=n=>{const b=el("button",{className:"btn",textContent:n>0?"+":"\u2212",onclick:()=>set(Math.max(0,Math.min(100,(v||0)+n)))});b.setAttribute("aria-label",d.name+(n>0?" faster":" slower"));return b};return el("div",{className:"tile"+(v?" on":"")},name,el("div",{className:"steps"},step(-25),el("span",{className:"big",textContent:v==null?"--":v?v+"%":"Off"}),step(25)))}
- const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words}))}
+ const words=v==null?"--":d.kind=="temperature"?temp(v,u):d.kind=="motion"?(v?"Moving":"Quiet"):(v?"Open":"Closed");return dig(el("div",{className:"tile"+(d.kind=="contact"&&v?" alert":"")},name,el("span",{className:"big",textContent:words})),`pi.${pi.id}.d${d.id}`)}
 const THEMES=[["midnight","Midnight"],["daylight","Daylight"],["red","Red"],["blue","Blue"],["green","Green"],["purple","Purple"],["orange","Orange"],["gray","Gray"],["matrix","Matrix"],["space","Starry Night"],["aurora","Northern Lights"],["ocean","Ocean"],["campfire","Campfire"]];
 // Backgrounds that move. Each step draws only what changed, a few times a second, so a Pi 3 can keep up.
 const SKIES={
@@ -2917,14 +3408,14 @@ function reopen(){if(!rebar||S.settings.theme==opened||!$("sheet").hidden||!$("p
 addEventListener("resize",()=>{if(S?.settings)paint()});document.addEventListener("visibilitychange",()=>{if(S?.settings)paint()});
 const unit=own=>S.settings.unit||own;
 const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
-const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",cameras:"Cameras",weather:"Weather",settings:"Settings"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
+const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",cameras:"Cameras",weather:"Weather",settings:"Settings",charts:"Charts"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
 // A name you gave a tab counts everywhere. Without one, widgets and Settings use the short name.
 const nameOf=(t,short)=>S?.names?.[t]||short&&SHORT[t]||NAMES[t];
 const rename=t=>openBoard({title:"New name, up to 20 letters. Leave it empty for "+(widgets&&SHORT[t]||NAMES[t])+".",text:S.names?.[t]||"",max:20,yes:"Save",ok:()=>true,done:v=>call("name-tab",{tab:t,name:v})});
 // Settings: a list of topics, and each opens its own small page.
-const MINE=["pis","weather","power","network","starlink","thermostat","cameras"],PAGES=["power","network","starlink","thermostat","cameras"];
+const MINE=["pis","weather","power","network","starlink","thermostat","cameras","history"],PAGES=["power","network","starlink","thermostat","cameras"];
 const topics=()=>[["pis",nameOf("pis",true),()=>{const n=S.pis.length,on=S.pis.filter(p=>p.state).length;return n?on==n?"All online":on+" of "+n:"Add one"}],["main","Main Screen",()=>widgets?"Widgets":"Tabs"],["weather","Weather",()=>S.weather.zip_name?.split(",")[0]||S.weather.zip||(S.weather.gps?"GPS":"Not set up")],...(kiosk?[["wifi","Wi-Fi",()=>S.wifi?.networks?.find(n=>n.on)?.ssid||""]]:[]),
- ...S.tabs.filter(t=>PAGES.includes(t)).map(t=>[t,nameOf(t,true),()=>S.settings[t]?"On":"Off"]),...(kiosk?[["screen","Brightness",()=>S.screen?S.screen.level+"%":""]]:[]),["theme","Theme",()=>THEMES.find(([k])=>k==S.settings.theme)?.[1]||""],["clock","Clock",()=>S.settings.clock+" Hour"],["units","Temperatures",()=>"\u00b0"+unit("F")]];
+ ...S.tabs.filter(t=>PAGES.includes(t)).map(t=>[t,nameOf(t,true),()=>S.settings[t]?"On":"Off"]),...(kiosk?[["screen","Brightness",()=>S.screen?S.screen.level+"%":""]]:[]),["theme","Theme",()=>THEMES.find(([k])=>k==S.settings.theme)?.[1]||""],["clock","Clock",()=>S.settings.clock+" Hour"],["history","History",()=>S.settings.record===false?"Paused":"30 days"],["units","Temperatures",()=>"\u00b0"+unit("F")]];
 function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>{const seg=k.at(-1)=="seg"&&!!k.pop();return el("div",{className:"opt"},el("span",{textContent:words}),el("div",{className:seg?"seg":""},...k))},named=(b,label)=>{b.setAttribute("aria-label",label);return b},grid=(...k)=>[el("div",{className:"grid opts"},...k)],line=t=>el("p",{className:"stat",style:"margin:8px 4px;max-width:640px",textContent:t});
  const show=(name,words,label=words)=>{const on=S.settings[name],b=named(el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)}),label);b.setAttribute("role","switch");b.setAttribute("aria-checked",on);return opt(words,b)};
  const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=named(el("button",{className:"btn",textContent:t,onclick:set(name,value)}),words+": "+t);b.setAttribute("aria-pressed",value===now);return b}),"seg");
@@ -2938,6 +3429,7 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
   weather(){const gps=show("gps","GPS receiver");if(gpsWords())gps.firstChild.append(el("br"),el("span",{className:"stat",textContent:gpsWords()}));return grid(opt("ZIP code"+(S.weather.zip_name?", "+S.weather.zip_name:""),el("button",{className:"btn",textContent:S.weather.zip||"Add ZIP Code",onclick:openPad})),gps,degrees())},
   theme(){const all=el("div",{className:"grid themes"},...THEMES.map(([k,t])=>{const dot=el("span",{className:"dot"}),b=named(el("button",{className:"btn",onclick:set("theme",k)},dot,t),"Colors: "+t);dot.dataset.theme=k;b.setAttribute("aria-pressed",k==S.settings.theme);return b}));return[all,...grid(...(SKIES[S.settings.theme]?[show("motion","Moving background"),show("detail","Extra detail")]:[]),show("glass","Frosted glass")),line((SKIES[S.settings.theme]?"Glass and extra detail look":"Glass looks")+" best on an iPad or a Pi 5. On the screen of a Pi 3 "+(SKIES[S.settings.theme]?"they":"it")+" can feel slow.")]},
   clock:()=>[...grid(pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),...(kiosk?[pick("standby","Clock screen after (min)",S.settings.standby,[0,"Off"],[1,"1"],[5,"5"],[15,"15"]),opt("See the clock screen",el("button",{className:"btn",textContent:"Show Now",onclick:startRest}))]:[])),...(kiosk?[line("When nobody has touched this screen for a while, it shows a large clock, the weather and any problems. A touch brings the page back.")]:[])],
+  history:()=>[...grid(show("record","Keep history"),show("trends","Small charts on the pages"),show("minutes","Extra detail")),...(T?.problem?[line(T.problem)]:[]),line("Every reading is kept for 30 days on "+here()+", with its low, average and high for each 5 minutes. Extra detail also keeps every minute of the last 7 days."),line("A tab that is off is not read, so it adds nothing to the history. The history also shows when doors opened and things moved, to anyone with this password."),el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"history-erase","Erase History","Tap Again To Erase"))],
   units:()=>[...grid(degrees()),line("Wind speed follows this too, in mph or km/h.")]};
  const page=t=>[...grid(show(t,widgets?"Show this widget":"Show this tab",nameOf(t,widgets)),opt("Name: "+nameOf(t,widgets),nameButton(t)),...(t=="thermostat"?[degrees()]:[]),...(t=="cameras"?[pick("live","Live video",S.settings.live||"full",["full","Full Screen"],["all","All"]),...(kiosk&&S.arlo?.signed?[opt("Arlo account",sureButton(0,"arlo-logout","Sign Out Of Arlo","Tap Again To Sign Out"))]:[])]:[])),
   ...(t=="network"&&kiosk?[el("div",{className:"menu"},item("wifi","Wi-Fi",S.wifi?.networks?.find(n=>n.on)?.ssid||"","to-wifi"))]:[]),
@@ -3007,30 +3499,30 @@ const order=v=>v.split(".").reduce((n,x)=>n*1e4+ +x,0);
 function newest(app){const all=[S.newest?.[app],...(app=="control-panel"?S.pis.map(p=>p.state?.system.version):[S.system.version,...S.pis.map(p=>p.state?.system.center?.version)])].filter(Boolean);return all.sort((a,b)=>order(b)-order(a))[0]}
 function version(name,app,v){const top=newest(app);if(!v)return el("span",{className:"hot",textContent:name+" is older than 1.10"});
  if(order(v)<order(top))return el("span",{className:"hot",textContent:name+" "+v+", "+top+" is out"});return el("span",{className:"stat",textContent:name+" "+v+(S.newest?.[app]?", newest":"")})}
-function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),use=(label,v)=>reading(label,v+"%",[0,1,3][level(v,[75,90])],["High","","Very High"],v),meters=[
-  s.chip==null?el("span",{className:"stat",textContent:"Chip --"}):chipSteps(s.model)?reading("Chip",temp(s.chip,u),level(s.chip,chipSteps(s.model)),["Warm","Hot, Slowed","Too Hot"],s.chip/.85):el("span",{className:"stat",textContent:"Chip "+temp(s.chip,u)}),
-  use("Memory",s.memory),use("Busy",s.load),use("Storage",s.disk)],bits=[el("span",{className:"stat",textContent:"On for "+up(s.up)})];
- if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi box"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...(id?[version("Control panel","control-panel",s.version)]:[]),...(!id||S.system.id&&s.id==S.system.id?[version("Command center","command-center",S.system.version)]:s.center?[version("Command center","command-center",s.center.version)]:[]),el("div",{className:"meters"},...meters),...updater(id,s))}
+function health(id,name,s,u){const down=s.projects.filter(p=>!p.running).map(p=>p.name),use=(label,v,k)=>dig(reading(label,v+"%",[0,1,3][level(v,[75,90])],["High","","Very High"],v),`pi.${id}.${k}`),meters=[
+  dig(s.chip==null?el("span",{className:"stat",textContent:"Chip --"}):chipSteps(s.model)?reading("Chip",temp(s.chip,u),level(s.chip,chipSteps(s.model)),["Warm","Hot, Slowed","Too Hot"],s.chip/.85):el("span",{className:"stat",textContent:"Chip "+temp(s.chip,u)}),`pi.${id}.chip`),
+  use("Memory",s.memory,"memory"),use("Busy",s.load,"load"),use("Storage",s.disk,"disk")],bits=[el("span",{className:"stat",textContent:"On for "+up(s.up)})];
+ if(down.length)bits.push(el("span",{className:"hot",textContent:"Stopped: "+down.join(", ")}));return el("div",{className:"pi box"},el("h2",{textContent:name}),...(s.model?[el("span",{className:"stat",textContent:shortModel(s.model)})]:[]),...bits,...(id?[version("Control panel","control-panel",s.version)]:[]),...(!id||S.system.id&&s.id==S.system.id?[version("Command center","command-center",S.system.version)]:s.center?[version("Command center","command-center",s.center.version)]:[]),el("div",{className:"meters"},...meters),...withCharts(updater(id,s),"pi."+id))}
 const lasts=m=>m>=2880?Math.round(m/1440)+" days":m>=60?Math.floor(m/60)+"h"+(m%60?" "+Math.round(m%60)+"m":""):Math.round(m)+" min";
-function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e.reading,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),w=v=>v==null?"--":v+" W";
- const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+hours(e.at)})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]))];
+function power(){const e=S.ecoflow;$("keys").hidden=!!e;if(!e)return[];const r=e.reading,box=(name,big,small,cls,k)=>dig(el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),"power."+k),w=v=>v==null?"--":v+" W";
+ const out=[el("div",{className:"pi"},el("h2",{textContent:e.name}),...(e.at?[el("span",{className:"stat",textContent:(r?"Read at ":"Last read at ")+hours(e.at)})]:[]),...(e.problem?[el("span",{className:"hot",textContent:e.problem})]:r?[]:[el("span",{className:"stat",textContent:"Waiting for the first reading"})]),...digIn("power"))];
  if(r){const low=r.battery==null?0:r.battery<=10?3:r.battery<=20?1:0,way={charging:"Charging",discharging:"In use",idle:"Idle"}[r.way]||"";
-  out.push(el("div",{className:"grid three"},box("Battery",r.battery==null?"--":r.battery+"%",(low?(low==3?"Very Low. ":"Low. "):"")+way,r.battery==null?"":"lv lv"+low),box(r.way=="charging"?"Full in":"Time left",r.minutes?lasts(r.minutes):"--"),box("Power in",w(r.in)),box("Power out",w(r.out)),box("From the wall",w(r.wall)),box("From solar",w(r.solar))))}
+  out.push(el("div",{className:"grid three"},box("Battery",r.battery==null?"--":r.battery+"%",(low?(low==3?"Very Low. ":"Low. "):"")+way,r.battery==null?"":"lv lv"+low,"battery"),box(r.way=="charging"?"Full in":"Time left",r.minutes?lasts(r.minutes):"--","","","left"),box("Power in",w(r.in),"","","in"),box("Power out",w(r.out),"","","out"),box("From the wall",w(r.wall),"","","wall"),box("From solar",w(r.solar),"","","solar")))}
  return out}
 const rate=b=>b==null?"--":b>=1e6?(b/1e6).toFixed(b>=1e7?0:1)+" Mbps":b>=1000?Math.round(b/1000)+" kbps":b?"Under 1 kbps":"0 kbps";
 // How strong Wi-Fi has to be is our own choice: -60 dBm and up is good, below -70 is weak.
-function online(name,s,error){const n=s?.network,off=!s&&/^Not answering/.test(error||""),row=(...k)=>el("span",{className:"stat"},...k),t=el("div",{className:"tile net"},el("div",{className:"both"},el("b",{textContent:name}),el("span",{className:"lv lv"+(s?0:off?3:1),textContent:s?"Online":off?"Offline":"Check"})));
- if(!s)t.append(row(error||""));else if(!n)t.append(row("Update Control Panel on this Pi to see its network"));else{const g=n.signal,l=g>=-60?0:g>=-70?1:3;t.append(row(n.address||"No address"),n.kind=="wifi"?row("Wi-Fi ",g==null?"":el("span",{className:"lv lv"+l,textContent:["Strong","Fair","","Weak"][l]+", "+g+" dBm"})):row(n.kind=="cable"?"Cable":"No connection"),row("Receiving "+rate(n.down)),row("Sending "+rate(n.up)))}return t}
-function net(){const i=S.internet,box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),el("span",{className:"stat",textContent:small})),own=S.system,listed=own.id&&S.pis.some(p=>p.state?.system.id==own.id);
+function online(name,s,error){const n=s?.network,mine=S.pis.find(p=>p.name==name&&p.state?.system==s),off=!s&&/^Not answering/.test(error||""),row=(...k)=>el("span",{className:"stat"},...k),t=el("div",{className:"tile net"},el("div",{className:"both"},el("b",{textContent:name}),el("span",{className:"lv lv"+(s?0:off?3:1),textContent:s?"Online":off?"Offline":"Check"})));
+ if(!s)t.append(row(error||""));else if(!n)t.append(row("Update Control Panel on this Pi to see its network"));else{const g=n.signal,l=g>=-60?0:g>=-70?1:3;t.append(row(n.address||"No address"),n.kind=="wifi"?row("Wi-Fi ",g==null?"":el("span",{className:"lv lv"+l,textContent:["Strong","Fair","","Weak"][l]+", "+g+" dBm"})):row(n.kind=="cable"?"Cable":"No connection"),row("Receiving "+rate(n.down)),row("Sending "+rate(n.up)))}return s?dig(t,"pi."+(mine?.id||0)+".down",false):t}
+function net(){const i=S.internet,box=(name,big,small,cls,k)=>dig(el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),el("span",{className:"stat",textContent:small})),"net."+k),own=S.system,listed=own.id&&S.pis.some(p=>p.state?.system.id==own.id);
  const why={up:"Your router still answers, so the problem is beyond it",down:"Your router does not answer either",none:"This screen's Pi has no network connection"}[i.router]||"",lasted=i.minutes==null?"":i.minutes<1?"less than a minute":lasts(i.minutes);
- return[el("div",{className:"grid three",style:"margin-top:14px"},box("Internet",i.up==null?"--":i.up?"Up":"Down",i.up==null?"Checking":i.up?"Checked every 10 seconds":why,i.up==null?"":"lv lv"+(i.up?0:3)),box("Response time",i.ms==null?"--":i.ms+" ms","Lower is better"),
+ return[el("div",{className:"grid three",style:"margin-top:14px"},box("Internet",i.up==null?"--":i.up?"Up":"Down",i.up==null?"Checking":i.up?"Checked every 10 seconds":why,i.up==null?"":"lv lv"+(i.up?0:3),"internet"),box("Response time",i.ms==null?"--":i.ms+" ms","Lower is better","","ms"),
   i.drop?box("Last dropped",hours(i.drop),i.over?"For "+lasted:"Still down, "+lasted+" so far","mid"):box("Last dropped","Never",i.since?"Since watching began, "+hours(i.since):"","mid")),
   el("div",{className:"grid three",style:"margin-top:12px"},...S.pis.map(p=>online(p.name,p.state?.system,p.error)),...(listed?[]:[online("This screen",own)]))]}
 const mild=(c,u)=>c==null?"--":Math.round(u=="F"?c*9/5+32:c)+"\u00b0",speed=(k,u)=>k==null?"--":Math.round(u=="F"?k*.621371:k)+(u=="F"?" mph":" km/h"),myUnit=()=>unit(S.pis.find(p=>p.state)?.state.unit||"F");
 function sayWeather(){const w=S.weather,r=w.reading,u=myUnit(),on=!!w.place;$("weather").hidden=!on;document.documentElement.classList.toggle("wx",on);if(on)$("weather").textContent=r?mild(r.temp,u)+u+" "+r.sky:"Weather"}
-function forecast(u){const w=S.weather,r=w.reading;u=myUnit();const head=el("div",{className:"pi"},el("h2",{textContent:w.place||"No place set"}),el("span",{className:"stat",textContent:r?"Read at "+hours(w.at):w.place?(w.problem?"":"Getting the weather"):"Add a ZIP code in Settings"}),...(w.problem?[el("span",{className:"hot",textContent:w.problem})]:[]),...(gpsWords()&&!w.gps.found?[el("span",{className:"stat",textContent:"GPS: "+gpsWords()})]:[]),el("span",{className:"stat",textContent:"Weather data by Open-Meteo.com"}));
+function forecast(u){const w=S.weather,r=w.reading;u=myUnit();const head=el("div",{className:"pi"},el("h2",{textContent:w.place||"No place set"}),el("span",{className:"stat",textContent:r?"Read at "+hours(w.at):w.place?(w.problem?"":"Getting the weather"):"Add a ZIP code in Settings"}),...(w.problem?[el("span",{className:"hot",textContent:w.problem})]:[]),...(gpsWords()&&!w.gps.found?[el("span",{className:"stat",textContent:"GPS: "+gpsWords()})]:[]),el("span",{className:"stat",textContent:"Weather data by Open-Meteo.com"}),...digIn("weather"));
  if(!r)return[head];const box=(name,big,small)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big mid",textContent:big}),el("span",{className:"stat sky",textContent:small}));
- return[head,el("div",{className:"grid three"},box("Now",mild(r.temp,u)+u,(r.sky?r.sky+", ":"")+"feels like "+mild(r.feels,u)),box("Wind",speed(r.wind,u),"Gusts to "+speed(r.gusts,u)),box("Humidity",r.humidity==null?"--":Math.round(r.humidity)+"%",r.sunrise&&r.sunset?"Sun "+hours(r.sunrise)+" to "+hours(r.sunset):"")),
+ return[head,el("div",{className:"grid three"},dig(box("Now",mild(r.temp,u)+u,(r.sky?r.sky+", ":"")+"feels like "+mild(r.feels,u)),"weather.temp"),dig(box("Wind",speed(r.wind,u),"Gusts to "+speed(r.gusts,u)),"weather.wind"),dig(box("Humidity",r.humidity==null?"--":Math.round(r.humidity)+"%",r.sunrise&&r.sunset?"Sun "+hours(r.sunrise)+" to "+hours(r.sunset):""),"weather.humidity")),
   el("div",{className:"grid days"},...r.days.map(d=>el("div",{className:"tile"},el("span",{textContent:d.day}),el("span",{className:"big",textContent:mild(d.high,u)+" / "+mild(d.low,u)}),el("span",{className:"stat sky",textContent:(d.sky||"--")+(d.rain==null?"":", "+Math.round(d.rain)+"% rain")}))))]}
 function gpsWords(){const g=S.weather.gps;return!g?"":g.found?(g.problem?g.problem+". Using the last position":"Position found"):g.problem?g.problem+(S.weather.zip?". Using the ZIP code":""):"Looking for a position"}
 // A number pad, because the touch screen may have no keyboard.
@@ -3057,7 +3549,7 @@ function heating(){const t=S.thermostat;if(!t)return[];const u=myUnit(),r=t.read
  const turn=(what,name,cls)=>{const now=aim?.what==what?aim.value:r[what],step=n=>{const b=btn(n>0?"+":"\u2212",()=>{const c=aim?.what==what?aim.value:r[what],v=u=="F"?(Math.round(c*9/5+32)+n-32)*5/9:Math.round(c*2)/2+n*.5;if(aim&&aim.what!=what)flushAim();clearTimeout(aim?.timer);aim={what,value:Math.round(Math.max(7,Math.min(33.4,v))*100)/100,timer:setTimeout(flushAim,900)};shown="";draw()},name+(n>0?" warmer":" cooler"));if(now==null)b.disabled=true;return b};
   return el("div",{className:"tile"},el("span",{textContent:name}),el("div",{className:"steps heat"},step(-1),el("span",{className:"big",textContent:now==null?"--":u=="C"?now.toFixed(1)+"\u00b0C":deg(now)}),step(1)))};
  const T=s=>s[0].toUpperCase()+s.slice(1),row=(words,...k)=>el("div",{className:"opt wide"},el("span",{textContent:words}),el("div",{},...k)),choice=(what,value,on,label,name=T(value))=>{const b=btn(name,()=>send(what,value),label+": "+name);b.setAttribute("aria-pressed",on);return b};
- return[head(t.name,...said,note(status),...(how?[note(how)]:[]),...(r.alert?[note(r.alert,true)]:[])),...pick,el("div",{className:"grid three"},box("Inside",u=="C"&&r.inside!=null?r.inside.toFixed(1)+"\u00b0C":deg(r.inside),r.humidity==null?"":"Humidity "+Math.round(r.humidity)+"%"),...(r.mode=="auto"?[turn("heat","Heat to"),turn("cool","Cool to")]:r.mode=="off"?[box("Set to","Off","No heating or cooling")]:[turn("target",r.mode=="cool"?"Cool to":"Heat to")])),
+ return[head(t.name,...said,note(status),...(how?[note(how)]:[]),...(r.alert?[note(r.alert,true)]:[]),...digIn("heat")),...pick,el("div",{className:"grid three"},dig(box("Inside",u=="C"&&r.inside!=null?r.inside.toFixed(1)+"\u00b0C":deg(r.inside),r.humidity==null?"":"Humidity "+Math.round(r.humidity)+"%"),"heat.inside"),...(r.mode=="auto"?[turn("heat","Heat to"),turn("cool","Cool to")]:r.mode=="off"?[box("Set to","Off","No heating or cooling")]:[turn("target",r.mode=="cool"?"Cool to":"Heat to")])),
   el("div",{className:"grid opts"},row("Mode",...r.modes.map(m=>m=="off"&&r.mode!="off"?sureButton("","thermostat","Off","Tap Again To Turn Off",0,{what:"mode",value:"off"}):choice("mode",m,r.mode==m,"Mode",m=="aux"?"Aux Heat":T(m)))),
    ...(r.comforts.length?[row("Comfort",...r.comforts.map(c=>choice("comfort",c.ref,r.comfort==c.ref,"Comfort",c.name)),...(r.hold?[btn("Resume Schedule",()=>send("resume",true))]:[]))]:[]),...(r.fan?[row("Fan",choice("fan","auto",r.fan=="auto","Fan"),choice("fan","on",r.fan=="on","Fan"))]:[]))]}
 // The cameras. A picture is made smaller once, then drawn wherever it shows, so big ones don't slow a Pi 3 down.
@@ -3115,17 +3607,17 @@ async function flushAim(){const a=aim;if(!a)return;clearTimeout(a.timer);await c
 function dish(){const d=S.starlink;if(!d)return[];const r=d.reading,note=(t,hot)=>el("span",{className:hot?"hot":"stat",textContent:t}),head=(...k)=>el("div",{className:"pi"},el("h2",{textContent:"Starlink"}),...k);
  if(!r)return[head(!d.problem?note("Looking for the dish"):d.problem=="away"?note("The dish can't be reached",true):note("The dish answered in a way this version doesn't understand. Its software may have changed.",true)),
   ...(d.problem=="away"?[el("p",{style:"margin:8px 4px;max-width:640px",textContent:"Connect "+(S.system.host||"this Pi")+" to the dish's own Wi-Fi or router. The readings then show up here by themselves."})]:[])];
- const box=(name,big,small,cls)=>el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),share=v=>v==null?"--":v+"%";
- return[head(note("On for "+up(r.uptime)),...(r.software?[note("Software "+r.software)]:[]),...r.notes.map(t=>note(t)),...r.alerts.map(t=>note(t,true))),
-  el("div",{className:"grid three"},box("Starlink",r.online?"Online":"Offline",r.why||"","lv lv"+(r.online?0:3)),box("Receiving",rate(r.down),"In use right now","mid"),box("Sending",rate(r.up),"In use right now","mid"),
-   box("Response time",r.ms==null?"--":r.ms+" ms","Lower is better"),box("Lost right now",share(r.lost),"Test signals without an answer"),box("Blocked view",share(r.blocked),r.blocked_now?"Something is in the way now":"Of the sky the dish looks at",r.blocked_now?"lv lv3":""))]}
+ const box=(name,big,small,cls,k)=>dig(el("div",{className:"tile"},el("span",{textContent:name}),el("span",{className:"big "+(cls||""),textContent:big}),...(small?[el("span",{className:"stat",textContent:small})]:[])),"dish."+k),share=v=>v==null?"--":v+"%";
+ return[head(note("On for "+up(r.uptime)),...(r.software?[note("Software "+r.software)]:[]),...r.notes.map(t=>note(t)),...r.alerts.map(t=>note(t,true)),...digIn("dish")),
+  el("div",{className:"grid three"},box("Starlink",r.online?"Online":"Offline",r.why||"","lv lv"+(r.online?0:3),"online"),box("Receiving",rate(r.down),"In use right now","mid","down"),box("Sending",rate(r.up),"In use right now","mid","up"),
+   box("Response time",r.ms==null?"--":r.ms+" ms","Lower is better","","ms"),box("Lost right now",share(r.lost),"Test signals without an answer","","lost"),box("Blocked view",share(r.blocked),r.blocked_now?"Something is in the way now":"Of the sky the dish looks at",r.blocked_now?"lv lv3":"","blocked"))]}
 // The Pi's own screen never scrolls. Everything shrinks a little until it fits, but buttons keep their size.
 // If that is not enough, the rest goes on another page. Phones and tablets scroll as usual.
 const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted={};document.documentElement.classList.toggle("fit",kiosk);
-function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#cameras,#forecast,#list")?blocks(e):[e])}
+function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#cameras,#forecast,#charts,#list")?blocks(e):[e])}
 let measured="";
 function tabs(){const key=[$("tabs").textContent,$("tabs").className.replace("long","").trim(),$("tabs").offsetWidth,document.documentElement.dataset.theme].join("|");if(key==measured)return;measured=key;const all=[...$("tabs").children].filter(b=>b.offsetWidth),l=$("tabs").classList;l.remove("long");l.toggle("long",all.some(b=>b.scrollWidth>b.clientWidth+1||b.getBoundingClientRect().right>innerWidth||innerWidth>700&&parseFloat(getComputedStyle(b).fontSize)<12))}
-function fit(){if(!kiosk||resting)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}if(v.id=="view-cameras"){v.style.setProperty("--z",1);if(spread()){$("pages").classList.remove("on");v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));return}}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
+function fit(){if(!kiosk||resting)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}if(v.id=="view-charts"&&spot()?.k){v.style.setProperty("--z",1);$("pages").classList.remove("on");$("charts").style.height=main.getBoundingClientRect().bottom-8-$("charts").getBoundingClientRect().top+"px";document.querySelector("#charts .plot")?.redo?.();return}$("charts").style.height="";if(v.id=="view-cameras"){v.style.setProperty("--z",1);if(spread()){$("pages").classList.remove("on");v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));return}}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
  // Growing back waits a while, so the text does not keep changing size.
@@ -3154,13 +3646,14 @@ const AREAS=["menu","pis","wifi","screen","page"];
 function openArea(a,from=a=="menu"?[]:["menu"]){if(!kiosk&&(a=="wifi"||a=="screen"))a="menu";area=a;trail=from;shown="";if(S)options(myUnit());for(const k of AREAS)$("area-"+k).hidden=k!=(AREAS.includes(a)?a:"page");crumb();first();if(a=="wifi"&&S?.wifi&&!S.wifi.busy&&Date.now()-searched>20000){searched=Date.now();call("wifi-scan",{})}else fit()}
 function crumb(){$("crumb").classList.toggle("top",area=="menu");const say=k=>k=="menu"?"Settings":S&&topics().find(([t])=>t==k)?.[1]||"",back=trail.at(-1);$("topic").textContent=say(area);$("up").hidden=!back;$("up").textContent="\u2039 "+(back=="menu"?"All Settings":back?say(back):"")}
 $("up").onclick=()=>{openArea(trail.at(-1),trail.slice(0,-1));scrollTo(0,0)};
-const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","weather","settings"];
+const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","weather","charts","settings"];
 // With widgets, the home page takes the place of the row of tabs.
 let tab="pis",before="pis",widgets=false;try{widgets=localStorage.layout=="widgets"}catch{}
+const place=()=>location.hash.slice(1);
 const shows=v=>!$("tab-"+v)?.hidden&&(v!="home"||widgets);
-function view(){const on=VIEWS.find(v=>location.hash=="#"+v&&shows(v))||(widgets?"home":S?.tabs?.find(shows)||"pis"),extra=on=="settings";if(!extra)tab=on;if(!extra&&on!="weather")before=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}
- document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");full();$("settings").lastChild.textContent=extra?"Done":"Settings";$("settings").classList.toggle("done",extra);$("home").hidden=extra&&tab=="home";$("tab-"+on)?.scrollIntoView({inline:"center",block:"nearest"});$("crumb").hidden=!extra;title();fit()}
-function title(){const on=VIEWS.find(v=>!$("view-"+v).hidden);$("date").textContent=widgets&&on!="home"?nameOf(on,true):S?.date||""}
+function view(){const on=VIEWS.find(v=>place().split("/")[0]==v&&shows(v))||(widgets?"home":S?.tabs?.find(shows)||"pis"),extra=on=="settings";if(!extra)tab=on;if(!extra&&on!="weather"&&on!="charts")before=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}
+ document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");full();$("settings").lastChild.textContent=extra?"Done":"Settings";$("settings").classList.toggle("done",extra);$("home").hidden=extra&&tab=="home";$("tab-"+on)?.scrollIntoView({inline:"center",block:"nearest"});$("crumb").hidden=!extra;title();if(on=="charts"){loadChart()}fit()}
+function title(){const on=VIEWS.find(v=>!$("view-"+v).hidden);$("date").textContent=on=="charts"&&widgets?nameOf(homeOf(spot()?.g||"net"),true):widgets&&on!="home"?nameOf(on,true):S?.date||""}
 const go=v=>{history.pushState(null,"","#"+v);first();view();scrollTo(0,0)};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
 $("settings").onclick=()=>{if($("settings").classList.contains("done"))return go(tab);openArea(tab=="home"?"menu":tab);go("settings")};$("weather").onclick=()=>go($("view-weather").hidden?"weather":before);
@@ -3170,7 +3663,119 @@ function grow(v,open){const c=$("card-"+v),from=open&&c?.getBoundingClientRect()
  const top=document.querySelector("header").getBoundingClientRect().bottom,w=innerWidth,h=innerHeight-top,g=$("grow");Object.assign(g.style,{left:0,top:top+"px",width:w+"px",height:h+"px"});g.hidden=false;
  const at={transform:`translate(${small.left}px,${small.top-top}px) scale(${small.width/w},${small.height/h})`,opacity:1},full={transform:"none",opacity:1};
  g.getAnimations().forEach(x=>x.cancel());g.animate(open?[at,{...full,offset:.65},{transform:"none",opacity:0}]:[{...full,opacity:.9},{...at,offset:.75},{...at,opacity:0}],{duration:open?300:260,easing:"ease-out"}).onfinish=()=>{g.hidden=true}}
-$("home").onclick=()=>grow(VIEWS.find(v=>!$("view-"+v).hidden),false);
+$("home").onclick=()=>{const v=VIEWS.find(v=>!$("view-"+v).hidden);grow(v=="charts"&&spot()?homeOf(spot().g):v,false)};
+// Charts, in four steps: a trend on each widget, small charts on its page, one chart, and a closer look at one day or a few hours.
+// T has the last 24 hours of everything, for the small ones. seenChart has what the open chart needs.
+let T=null,seenChart=null,range=86400,face="chart",compare=false,cursor=null;
+const DAY=86400,two=n=>String(n).padStart(2,"0"),clockAt=t=>{const d=new Date(t*1000);return hours(two(d.getHours())+":"+two(d.getMinutes())).replace(/:00(?= )/,"")},dayAt=(t,o={month:"short",day:"numeric"})=>new Date(t*1000).toLocaleDateString("en-US",o),midnight=(t,n=0)=>{const d=new Date(t*1000);d.setHours(0,0,0,0);d.setDate(d.getDate()+n);return d/1000};
+const GROUPS={net:["network","network"],power:["power","power"],dish:["starlink","starlink"],heat:["thermostat","thermostat"],weather:["weather","weather"],cam:["cameras","cameras"]},groupOf=k=>k.startsWith("pi.")?k.split(".").slice(0,2).join("."):k.split(".")[0];
+const groupName=g=>g.startsWith("pi.")?S.pis.find(p=>"pi."+p.id==g)?.name||here():nameOf(GROUPS[g][0],true),homeOf=g=>g.startsWith("pi.")?"pis":GROUPS[g][0];
+const WITH={"heat.inside":["heat.target","heat.heat","heat.cool"],"weather.temp":["weather.feels"],"power.in":["power.out"],"power.out":["power.in"]};
+// Units: how a stored value (always metric) is changed for show, and how it is written.
+const myKind=k=>({temp:{to:v=>myUnit()=="F"?v*9/5+32:v,say:v=>Math.round(v*10)/10+"\u00b0",end:myUnit(),least:4},pct:{say:v=>(v<10?Math.round(v*10)/10:Math.round(v))+"%",zero:true,top:100},bps:{say:rate,zero:true,least:1000},watts:{say:v=>Math.round(v).toLocaleString("en-US")+" W",zero:true,least:20},ms:{say:v=>Math.round(v)+" ms",zero:true,least:20},dbm:{say:v=>Math.round(v)+" dBm",least:10},wind:{to:v=>myUnit()=="F"?v*.621371:v,say:v=>Math.round(v)+(myUnit()=="F"?" mph":" km/h"),zero:true,least:10},minutes:{say:lasts,zero:true,least:60}}[k]||{say:String});
+const shown1=(k,v)=>{const m=myKind(k);return v==null?"--":m.say(m.to?m.to(v):v)+(m.end||"")};
+// The colors of what is not a number. The words always stand next to them.
+const stateColor=v=>/^(Online|Up|Connected|All running|Normal)$/.test(v)?"#2fa84f":/^(Offline|Down|Stopped|Not |Switched off|Blocked)/.test(v)?"#dc3c3d":/^(Off|Closed|Quiet|Idle)/.test(v)?"var(--off)":/^(Heat|Discharging|In use|Restart)/.test(v)?"var(--s2)":/^(Cool)/.test(v)?"var(--s1)":/^Charging/.test(v)?"var(--s3)":"var(--link)";
+const svg=(cls,inside,box="0 0 100 100")=>`<svg class="${cls}" viewBox="${box}" preserveAspectRatio="none" aria-hidden="true">${inside}</svg>`;
+// Lines stop where nothing was recorded, and start again after it. A single point becomes a dot.
+function line(points,x,y,step,band){const runs=[];let last=-1e18;for(const p of points){if(p[2]==null)continue;if(p[0]-last>step*1.6)runs.push([]);runs.at(-1).push(p);last=p[0]}const at=(p,i)=>x(p[0]).toFixed(1)+" "+y(p[i]).toFixed(1);
+ return(band?runs.map(r=>`<path class="a" d="M${band=="floor"?x(r[0][0]).toFixed(1)+" 100L":""}${r.map(p=>at(p,band=="floor"?2:3)).join("L")}${band=="floor"?"L"+x(r.at(-1)[0]).toFixed(1)+" 100":"L"+r.slice().reverse().map(p=>at(p,1)).join("L")}z"/>`).join(""):"")+runs.map(r=>`<path class="l" d="M${r.map(p=>at(p,2)).join("L")}${r.length<2?"h.01":""}"/>`).join("")}
+function reach(kind,lists){const m=myKind(kind);let lo=Infinity,hi=-Infinity;for(const l of lists)for(const p of l)if(p[2]!=null){lo=Math.min(lo,p[1]);hi=Math.max(hi,p[3])}if(lo>hi)return null;if(m.zero)lo=Math.min(0,lo);const wide=Math.max(hi-lo,m.least||0,m.zero&&!m.top?0:m.top?1:0),spare=wide-(hi-lo);return m.top&&hi>20?[0,100]:m.zero?[0,hi+spare]:[lo-spare/2,hi+spare/2]}
+const points24=k=>(T?.series[k]?.v||[]).map((v,i)=>[T.from+i*T.step,v,v,v]);
+// A small line without numbers, for the last 24 hours.
+function trend(keys,fill="floor"){keys=keys.filter(k=>points24(k).some(p=>p[2]!=null));const lists=keys.map(points24);if(!lists.length)return"";let lo=Infinity,hi=-Infinity;for(const l of lists)for(const p of l)if(p[2]!=null){lo=Math.min(lo,p[2]);hi=Math.max(hi,p[2])}const least=myKind(T.series[keys[0]].kind).least||(hi>20?10:1),spare=Math.max(0,least-(hi-lo))/2,wide=hi-lo+2*spare;
+ return svg("trend",lists.map((l,i)=>(lists.length<2?"<g>":`<g class="own" style="--c:${keys[i].startsWith("pi.")?piColor(groupOf(keys[i])):`var(--s${i+1})`}">`)+line(l,t=>(t-T.from)/DAY*100,v=>94-(v-lo+spare)/wide*88,T.step,lists.length<2&&fill)+"</g>").join(""))}
+const known=k=>!!T?.series[k],toChart=k=>openChart(groupOf(k)+"/"+k);
+// Makes a reading open its chart, with a small line next to its number when there is room.
+function dig(e,k,small=true){if(!known(k))return e;e.classList.add("dig");e.tabIndex=0;e.setAttribute("role","button");e.setAttribute("aria-label",e.textContent+". Open its chart");e.onclick=()=>toChart(k);e.onkeydown=x=>{if(x.key=="Enter"||x.key==" "){x.preventDefault();toChart(k)}};
+ const big=e.querySelector(":scope>.big"),t=small&&big&&T.series[k].v&&trend([k]);if(t&&S.settings.trends!==false){const i=el("i",{innerHTML:t}),w=el("div",{className:"withline"});big.replaceWith(w);w.append(big,i)}return e}
+const digIn=g=>{if(!T||!Object.keys(T.series).some(k=>groupOf(k)==g))return[];const b=el("button",{className:"btn small dig-in",innerHTML:drawing(ICONS.history),onclick:()=>openChart(g)});b.append("Charts");b.setAttribute("aria-label","Charts for "+groupName(g));return[b]};
+const withCharts=(out,g)=>{const b=digIn(g);if(!b.length)return out;b[0].classList.remove("dig-in");b[0].classList.add("charts-in");const acts=out.at(-1);if(acts?.classList.contains("acts")){acts.prepend(b[0]);return out}return[...out,el("div",{className:"acts"},b[0])]};
+async function past(path=""){const r=await fetch("/history"+path);if(!r.ok)throw 0;return r.json()}
+let asked=0;
+async function trends(){if(document.hidden||resting||!S)return;asked=Date.now();try{const t=await past();if(!t.series||!Object.keys(t.series).length){setTimeout(trends,30000);return}T=t;shown="";for(const c of $("cards").children)c.dataset.key="";draw();fit()}catch{}}
+// Where you are: charts/group, charts/group/reading, or charts/group/reading/from-to for a closer look.
+const spot=()=>{const[v,g,k,z]=place().split("/");return v=="charts"&&g?{g,k,zoom:z?.split("-").map(Number)}:null};
+function openChart(path){cursor=null;if(path.split("/").length<4)face="chart";go("charts/"+path)}
+const span=s=>{if(s.zoom)return s.zoom;const now=Math.floor(Date.now()/1000);return[now-range,now]};
+let listAt=0;  // where the list of changes starts
+async function loadChart(){if(spot()&&S&&Date.now()-asked>60000)await trends();const s=spot();if(!s||!T||!S)return;const[a,b]=span(s),kind=T.series[s.k]?.kind,keys=!s.k?Object.keys(T.series).filter(k=>groupOf(k)==s.g):[s.k,...(kind=="state"?[]:mates(s.k)),...(s.g.startsWith("pi.")&&known(s.g+".online")&&!s.k.endsWith(".online")?[s.g+".online"]:[])],id=[place(),range,compare].join();
+ if(seenChart?.id!=id){listAt=0;if(seenChart)$("charts").style.opacity=.5}
+ try{const d=await past(`/${a}/${b}/${s.k?720:120}/${keys.join(",")}`);if(id!=[place(),range,compare].join())return;seenChart={id,a,b,...d};drawChart()}catch{if(!seenChart||seenChart.id!=id){seenChart=null;$("charts").replaceChildren(whereBar(s),el("p",{className:"hot",style:"margin:8px 4px",textContent:"The history could not be read. It tries again in a minute."}))}}$("charts").style.opacity="";fit()}
+const piColor=g=>{const i=S.pis.findIndex(p=>"pi."+p.id==g);return i<0||i>7?"var(--soft)":`var(--s${i+1})`};
+const mates=k=>{const p=/^pi\.\w+\.(\D\w*)$/.exec(k);return p?(compare?S.pis.map(x=>`pi.${x.id}.${p[1]}`).filter(x=>x!=k&&known(x)):[]).slice(0,7):(WITH[k]||[]).filter(known)};
+const toggle=(words,on,f,label)=>{const b=el("button",{className:"btn",textContent:words,onclick:f});b.setAttribute("aria-pressed",on);if(label)b.setAttribute("aria-label",label);return b};
+function whereBar(s,...more){const up=el("button",{className:"btn up",textContent:"\u2039 "+(s.zoom?"Back":s.k?groupName(s.g):nameOf(homeOf(s.g),true)),onclick(){s.zoom?openChart(s.g+"/"+s.k):s.k?openChart(s.g):go(homeOf(s.g))}}),name=s.k?T?.series[s.k]?.name||"":s.g.startsWith("pi.")?groupName(s.g):"Charts",short=kiosk||innerWidth<700;
+ let pick;if(s.zoom){const[a,b]=s.zoom,day=b-a>40000,move=n=>openChart(`${s.g}/${s.k}/${day?midnight(a,n)+"-"+midnight(a,n+1):a+n*(b-a)+"-"+(b+n*(b-a))}`),first=T.now-30*DAY,old=el("button",{className:"btn",textContent:"\u2039 Earlier",disabled:a<=first,onclick:()=>move(-1)}),later=el("button",{className:"btn",textContent:"Later \u203a",disabled:b>=T.now,onclick:()=>move(1)});pick=el("div",{className:"seg"},old,later)}
+ else pick=el("div",{className:"seg"},...[[DAY,"24 Hours"],[7*DAY,"7 Days"],[30*DAY,"30 Days"]].map(([n,t])=>toggle(t,range==n,()=>{range=n;cursor=null;if(n==DAY)face="chart";loadChart()},"Show the last "+t)));
+ return el("div",{className:"where"},el("div",{},up,el("h2",{textContent:name})),...more,pick)}
+function strip(events,a,b,tall){const box=el("div",{className:"strip "+(tall||"")}),end=Math.min(b,seenChart.now);let used=a;const put=(from,to,color)=>{if(to>from)box.append(el("i",{style:`width:${((to-from)/(b-a)*100).toFixed(3)}%;background:${color}${color=="#dc3c3d"?";min-width:3px":""}`}))};
+ pieces(events,a,end).forEach(([f,t,v])=>{put(used,f,"none");put(f,t,v==null?"none":stateColor(v));used=t});return box}
+const pieces=(events,a,end)=>events.map(([t,v],i)=>[Math.max(a,t),Math.min(end,events[i+1]?.[0]??end),v]).filter(([f,t])=>t>f);
+function drawChart(){const s=spot(),box=$("charts");if(!s||!seenChart||!T)return;const kept=scrollY;box.className=s.k?"one":"";
+ if(!s.k){const all=Object.keys(seenChart.series),cells=all.map(k=>{const m=T.series[k],d=seenChart.series[k],b=el("button",{className:"tile chart",onclick:()=>toChart(k)}),last=m.last,name=el("span",{textContent:m.name});b.setAttribute("aria-label",m.name+", open its chart");
+   if(d.events){const now=d.events.at(-1)?.[1];b.append(el("div",{className:"top"},name,el("b",{textContent:now??"--"})),strip(d.events,seenChart.a,seenChart.b,"pic"),el("div",{className:"ends"},el("span",{textContent:sayFrom()}),el("span",{textContent:"Now"})));return b}
+   const r=reach(m.kind,[d.points]);let lo=Infinity,hi=-Infinity;for(const p of d.points){lo=Math.min(lo,p[1]);hi=Math.max(hi,p[3])}
+   b.append(el("div",{className:"top"},name,el("b",{textContent:shown1(m.kind,last)})),el("div",{className:"pic",innerHTML:r?svg("trend",line(d.points,t=>(t-seenChart.a)/(seenChart.b-seenChart.a)*100,v=>97-(v-r[0])/(r[1]-r[0])*94,seenChart.step,"band")):""}),el("div",{className:"ends"},el("span",{textContent:sayFrom()}),el("span",{textContent:r?shown1(m.kind,lo)+" to "+shown1(m.kind,hi):"Nothing recorded"})));return b});
+  box.replaceChildren(whereBar(s),el("div",{className:"grid many"},...cells));return}
+ if(!T.series[s.k]||!seenChart.series[s.k]){box.replaceChildren(whereBar(s),el("div",{className:"tile sheet"},el("p",{className:"stat",textContent:"There is no history of this reading any more."})));return}
+ (T.series[s.k].kind=="state"?oneState:oneNumber)(s,box);if(!kiosk)scrollTo(0,kept)}
+const sayFrom=()=>range==DAY?"24 hours ago":dayAt(seenChart.a),sayWhen=t=>seenChart.b-seenChart.a>8*DAY?dayAt(t):dayAt(t,{weekday:"short"})+" "+clockAt(t);
+function ticks(lo,hi,n,kind){const raw=(hi-lo)/n,steps=kind=="minutes"?[15,30,60,120,240,480,720,1440,2880,5760]:null;let step;if(steps)step=steps.find(x=>x>=raw)||raw;else{const p=10**Math.floor(Math.log10(raw));step=[1,2,2.5,5,10].find(x=>x*p>=raw*.999)*p}const out=[];for(let v=Math.floor(lo/step+1e-6)*step;v<hi+step*.999;v+=step)out.push(Math.abs(v)<step/1e6?0:v);return out}
+function times(a,b,wide){const week=b-a>2*DAY&&b-a<9*DAY&&wide/7>34,n=wide/(b-a>2*DAY?58:66),step=week?DAY:[900,1800,3600,7200,10800,14400,21600,43200,DAY,2*DAY,5*DAY,7*DAY,10*DAY].find(x=>(b-a)/x<=n)||10*DAY,out=[];if(step<DAY){for(let t=midnight(a);t<=b;t+=step)if(t>=a)out.push([t,clockAt(t)])}else for(let i=0,t;(t=midnight(a,i))<=b;i+=step/DAY)if(t>=a)out.push([t,week?dayAt(t,{weekday:"short"}):dayAt(t)]);return out}
+function limitsOf(k){const last=k.split(".").at(-1);if(last=="chip"){const p=S.pis.find(p=>k.startsWith("pi."+p.id+".")),st=chipSteps(p?p.state?.system.model:S.system.model);return st?[[st[1],"Slows down"]]:[]}return last=="disk"||last=="memory"?[[90,"Very high"]]:last=="battery"?[[20,"Low"]]:[]}
+function oneNumber(s,box){const m=T.series[s.k],K=myKind(m.kind),to=K.to||(v=>v),more=Object.keys(seenChart.series).filter(k=>k!=s.k&&seenChart.series[k].points),main=seenChart.series[s.k].points,long=seenChart.b-seenChart.a>2*DAY,all=[s.k,...more];
+ const order=/^pi\./.test(s.k)?S.pis.map(p=>"pi."+p.id):null,color=k=>!more.length?"var(--link)":order?piColor(groupOf(k)):`var(--s${1+[...all].sort().indexOf(k)})`,label=k=>order?groupName(groupOf(k)):T.series[k].name;
+ let lo=[0,Infinity],hi=[0,-Infinity],sum=0;for(const p of main){sum+=p[2];if(p[1]<lo[1])lo=[p[0],p[1]];if(p[3]>hi[1])hi=[p[0],p[3]]}
+ const cell=(name,v,when)=>el("div",{className:"tile"},el("span",{textContent:name}),el("b",{textContent:shown1(m.kind,v)}),el("span",{className:"stat",textContent:when||"\u00a0"}));
+ const canCompare=order&&S.pis.filter(p=>known(`pi.${p.id}.${s.k.split(".")[2]}`)).length>1,tools=[...(canCompare&&!(kiosk&&s.zoom)?[toggle(kiosk?"Compare":"Compare Pis",compare,()=>{compare=!compare;cursor=null;loadChart()})]:[]),...(kiosk&&long&&main.length?[toggle("By Hour",face=="hours",()=>{face=face=="hours"?"chart":"hours";drawChart();fit()})]:[])];
+ const sub=s.zoom?el("span",{className:"stat",textContent:s.zoom[1]-s.zoom[0]>40000?dayAt(seenChart.a,{weekday:"long",month:"long",day:"numeric"}):dayAt(seenChart.a)+", "+clockAt(seenChart.a)+" to "+clockAt(seenChart.b)}):null;
+ const out=[whereBar(s,...(sub?[sub]:[]),...tools)];
+ if(!main.length){box.replaceChildren(...out,el("div",{className:"tile sheet"},el("p",{className:"stat",textContent:"Nothing was recorded in this time."})));return}
+ out.push(el("div",{className:"sums"},s.zoom?cell("Average",sum/main.length):cell("Now",m.last),s.zoom?cell("Change",null):cell("Average",sum/main.length),cell("Low",lo[1],sayWhen(lo[0])),cell("High",hi[1],sayWhen(hi[0]))));
+ if(s.zoom){const d=to(main.at(-1)[2])-to(main[0][2]),c=out.at(-1).children[1];c.children[1].textContent=(d>0?"+":d<0?"\u2212":"")+K.say(Math.abs(d));c.children[2].textContent="Start to end"}
+ const read=el("div",{className:"read"}),plot=el("div",{className:"plot",tabIndex:0}),chart=el("div",{className:"tile sheet"},read,plot);plot.setAttribute("role","img");plot.setAttribute("aria-label",`${m.name}: average ${shown1(m.kind,sum/main.length)}, low ${shown1(m.kind,lo[1])}, high ${shown1(m.kind,hi[1])}. Use the arrow keys to read it`);
+ const on=s.g+".online",state=seenChart.series[on]?.events;if(state?.some(e=>e[1]!="Online"&&e[1]!=null))chart.append(el("div",{className:"bars strip",title:"Online"}));
+ if(kiosk&&face=="hours"&&long)out.push(byHour(s,main,m));else out.push(chart);
+ if(!kiosk&&long)out.push(byHour(s,main,m),byDay(s,main,m));box.replaceChildren(...out);if(!chart.isConnected)return;
+ // The big chart is drawn at its real size, so its text stays sharp.
+ plot.redo=()=>{const W=plot.clientWidth,H=plot.clientHeight;if(!W||!H)return;const conv=l=>l.map(p=>[p[0],...p.slice(1).map(to)]),lists=all.map(k=>conv(seenChart.series[k].points)),r0=reach(m.kind,all.map(k=>seenChart.series[k].points)),limits=limitsOf(s.k).filter(([v])=>v<=r0[1]+8&&v>=r0[0]-8);
+  let[r1,r2]=[to(r0[0]),to(r0[1])];for(const[v]of limits){r1=Math.min(r1,to(v));r2=Math.max(r2,to(v))}const ys=K.top&&r2>=100?[0,25,50,75,100]:ticks(r1,r2,Math.max(2,Math.min(5,Math.floor(H/55))),m.kind);if(K.zero&&ys[0]<0)ys.shift();const y1=ys[0],y2=ys.at(-1),L=8+Math.max(...ys.map(v=>K.say(v).length))*7.6,B=22,x=t=>L+(t-seenChart.a)/(seenChart.b-seenChart.a)*(W-L-6),y=v=>8+(1-(v-y1)/(y2-y1))*(H-B-8);
+  let g=ys.map(v=>`<path class="g" d="M${L} ${y(v).toFixed(1)}H${W}"/><text x="${L-8}" y="${(y(v)+4.5).toFixed(1)}" text-anchor="end">${K.say(v)}</text>`).join("");for(const[t,w]of times(seenChart.a,seenChart.b,W-L)){const at=x(t);if(at<L+14||at>W-18)continue;g+=`<text x="${at.toFixed(1)}" y="${H-4}" text-anchor="middle">${w}</text>`}
+  for(const[v,w]of limits)g+=`<path class="lim" d="M${L} ${y(to(v)).toFixed(1)}H${W}"/><text x="${W-4}" y="${(y(to(v))-6).toFixed(1)}" text-anchor="end">${w}, ${K.say(to(v))}</text>`;
+  lists.forEach((l,i)=>{g+=`<g style="--c:${color(all[i])}">${line(l,x,y,seenChart.step,!more.length&&"band")}</g>`});
+  plot.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${g}<g class="mark"></g></svg>`;
+  const strip0=chart.querySelector(".bars");if(strip0){const b=strip(state,seenChart.a,seenChart.b,"bars");b.style.marginLeft=L+"px";b.style.marginRight="6px";strip0.replaceWith(b)}
+  const near=t=>{let best=null;for(const p of main)if(!best||Math.abs(p[0]-t)<Math.abs(best[0]-t))best=p;return best};
+  const mark=()=>{const g=plot.querySelector(".mark"),p=cursor!=null&&near(cursor);if(!p){g.innerHTML="";const keys=more.length?all.map(k=>el("span",{className:"key",style:"--c:"+color(k),textContent:label(k)})):[el("span",{className:"key",textContent:"Average"}),...(seenChart.step>=300?[el("span",{className:"key block",style:"--c:color-mix(in srgb,var(--link) 35%,transparent)",textContent:"Low to high"})]:[])];read.replaceChildren(...keys,...(innerWidth>500?[el("span",{className:"stat",textContent:"Touch the chart to read it"})]:[]));return}
+   g.innerHTML=`<path class="x" d="M${x(p[0]).toFixed(1)} 8V${H-B}"/>`+all.map((k,i)=>{const q=lists[i].find(q=>q[0]==p[0]);return q?`<circle class="d" style="--c:${color(k)}" r="5" cx="${x(q[0]).toFixed(1)}" cy="${y(q[2]).toFixed(1)}"/>`:""}).join("");
+   const say=[el("span",{className:"stat",textContent:long&&seenChart.step>=3600||long?dayAt(p[0],{weekday:"short",month:"short",day:"numeric"})+", "+clockAt(p[0]):clockAt(p[0])})];
+   if(more.length)for(const k of all){const q=seenChart.series[k].points.find(q=>q[0]==p[0]);if(q)say.push(el("span",{className:"key",style:"--c:"+color(k)},el("b",{textContent:shown1(m.kind,q[2])}),el("span",{className:"stat",textContent:label(k)})))}
+   else say.push(el("b",{textContent:shown1(m.kind,p[2])}),...(p[1]!=p[3]?[el("span",{className:"stat",textContent:shown1(m.kind,p[1])+" to "+shown1(m.kind,p[3])})]:[]));
+   const w=seenChart.b-seenChart.a;if(w>4*3600){const day=w>2*DAY,b=el("button",{className:"btn",textContent:"Zoom In",onclick(){const t=p[0],from=day?midnight(t):Math.floor((t-5400)/1800)*1800;openChart(`${s.g}/${s.k}/${from}-${day?midnight(t,1):from+10800}`)}});b.setAttribute("aria-label","Zoom in to "+(day?dayAt(p[0]):clockAt(p[0])));say.push(b)}read.replaceChildren(...say)};
+  const point=e=>{const r=plot.getBoundingClientRect();cursor=seenChart.a+((e.clientX-r.left)*W/r.width-L)/(W-L-6)*(seenChart.b-seenChart.a);mark()};plot.onpointerdown=point;plot.onpointermove=e=>{if(e.pointerType=="mouse"||e.pressure||e.buttons)point(e)};
+  plot.onkeydown=e=>{const by={ArrowLeft:-1,ArrowRight:1}[e.key];if(e.key=="Enter")return read.querySelector("button")?.click();if(!by)return;e.preventDefault();const i=cursor==null?(by<0?main.length:-1):main.indexOf(near(cursor));cursor=main[Math.max(0,Math.min(main.length-1,i+by))][0];mark()};mark()};
+ plot.redo()}
+// Every hour of every day as a color, so a daily pattern stands out. A tap opens that day.
+function byHour(s,main,m){const days=[],K=myKind(m.kind),to=K.to||(v=>v);for(let i=0,t;(t=midnight(seenChart.a,i))<seenChart.b;i++)days.push(t);const cells=days.map(()=>Array.from({length:24},()=>[0,0]));for(const p of main){const d=days.findLastIndex(t=>t<=p[0]),c=cells[d]?.[new Date(p[0]*1000).getHours()];if(c){c[0]+=p[2];c[1]++}}
+ const values=cells.flat().filter(c=>c[1]).map(c=>c[0]/c[1]),lo=Math.min(...values),hi=Math.max(...values),paint=v=>`color-mix(in oklab,var(--link) ${Math.round(8+(hi>lo?(v-lo)/(hi-lo):.5)*92)}%,var(--tile))`;
+ const heat=el("div",{className:"hours"}),read=el("div",{className:"read"},el("h3",{textContent:"By hour of the day"}),el("span",{className:"stat",textContent:shown1(m.kind,lo)}),el("span",{className:"ramp",style:`background:linear-gradient(90deg,${paint(lo)},${paint(hi)})`}),el("span",{className:"stat",textContent:shown1(m.kind,hi)}));
+ const L=52,B=20,n=days.length,every=n>10?Math.ceil(n/(innerWidth<600?5:10)):1;let g="";cells.forEach((d,i)=>d.forEach((c,h)=>{if(c[1])g+=`<i style="left:calc(${L}px + (100% - ${L}px)*${i/n});top:calc((100% - ${B}px)*${h/24});width:calc((100% - ${L}px)/${n} - 1.5px);height:calc((100% - ${B}px)/24 - 1px);background:${paint(c[0]/c[1])};position:absolute;border-radius:2px"></i>`}));
+ heat.innerHTML=g+[0,6,12,18].map(h=>`<span class="stat" style="position:absolute;left:0;font-size:13px;line-height:1;top:calc((100% - ${B}px)*${h/24})">${clockAt(midnight(seenChart.a)+h*3600)}</span>`).join("")+days.map((t,i)=>i%every?"":`<span class="stat" style="position:absolute;bottom:0;font-size:13px;line-height:1;white-space:nowrap;left:calc(${L}px + (100% - ${L}px)*${i/n})">${n>10?dayAt(t):dayAt(t,{weekday:"short"})}</span>`).join("");
+ heat.setAttribute("role","img");heat.setAttribute("aria-label",`${m.name} for each hour of each day, from ${shown1(m.kind,lo)} to ${shown1(m.kind,hi)}`);
+ const tell=e=>{const r=heat.getBoundingClientRect(),f=heat.clientWidth/r.width,i=Math.floor(((e.clientX-r.left)*f-L)/(heat.clientWidth-L)*n),h=Math.floor((e.clientY-r.top)*f/(heat.clientHeight-B)*24),c=cells[i]?.[h];if(!c?.[1])return;const b=el("button",{className:"btn",textContent:"Open This Day",onclick:()=>openChart(`${s.g}/${s.k}/${days[i]}-${midnight(days[i],1)}`)});read.replaceChildren(el("h3",{textContent:dayAt(days[i],{weekday:"short",month:"short",day:"numeric"})+", "+clockAt(days[i]+h*3600)}),el("b",{textContent:shown1(m.kind,c[0]/c[1])}),b)};
+ heat.onpointerdown=tell;heat.onpointermove=e=>{if(e.pointerType=="mouse")tell(e)};return el("div",{className:"tile sheet"},read,heat)}
+function byDay(s,main,m){const days=new Map;for(const p of main){const t=midnight(p[0]),d=days.get(t)||[Infinity,0,-Infinity,0];d[0]=Math.min(d[0],p[1]);d[1]+=p[2];d[2]=Math.max(d[2],p[3]);d[3]++;days.set(t,d)}const all=[...days].sort((a,b)=>b[0]-a[0]),lo=Math.min(...all.map(d=>d[1][0])),wide=Math.max(...all.map(d=>d[1][2]))-lo||1;
+ return el("div",{className:"tile sheet"},el("h3",{textContent:"Day by day"}),el("table",{className:"days-by"},el("thead",{},el("tr",{},...["Day","Low","Average","High",""].map((t,i)=>el("th",{textContent:t,className:i==4?"wide":""})))),el("tbody",{},...all.map(([t,d])=>{const open=()=>openChart(`${s.g}/${s.k}/${t}-${midnight(t,1)}`),i=el("i",{style:`left:${(d[0]-lo)/wide*100}%;width:${Math.max(2,(d[2]-d[0])/wide*100)}%`});return el("tr",{onclick:open},el("td",{},el("button",{textContent:dayAt(t,{weekday:"short",month:"short",day:"numeric"})})),...[d[0],d[1]/d[3],d[2]].map(v=>el("td",{textContent:shown1(m.kind,v)})),el("td",{className:"wide",style:"width:34%"},el("span",{className:"span"},i)))}))))}
+// What is not a number: a bar of time, how long it was in each state, and a list of the changes.
+function oneState(s,box){const m=T.series[s.k],ev=seenChart.series[s.k].events,end=Math.min(seenChart.b,seenChart.now),all=pieces(ev,seenChart.a,end).filter(p=>p[2]!=null),total=all.reduce((n,[f,t])=>n+t-f,0),by=new Map;for(const[f,t,v]of all)by.set(v,(by.get(v)||0)+t-f);const said=n=>n<60?"Under a minute":lasts(n/60),share=n=>{const p=n/total*100;return p>99.9&&p<100?"99.9%":p<.1?"Under 0.1%":Math.round(p*10)/10+"%"};
+ const names=[...by].sort((a,b)=>b[1]-a[1]),bar=strip(ev,seenChart.a,seenChart.b);bar.style.height=kiosk?"44px":"64px";const axis=el("div",{style:"position:relative;height:18px"});for(const[t,w]of times(seenChart.a,seenChart.b,Math.min(innerWidth,1200)-60)){const at=(t-seenChart.a)/(seenChart.b-seenChart.a)*100;if(at>3&&at<96)axis.append(el("span",{className:"stat",style:`position:absolute;left:${at}%;transform:translateX(-50%);white-space:nowrap;font-size:13px`,textContent:w}))}
+ const rows=pieces(ev,seenChart.a,end).filter(p=>p[2]!=null).reverse(),fits=kiosk?Math.max(2,Math.floor((innerHeight-290)/41)):60,room=rows.length>fits&&kiosk?Math.max(1,fits-1):fits;listAt=Math.min(listAt,Math.max(0,Math.ceil(rows.length/room)-1)*room);
+ const turnTo=(words,n,off)=>el("button",{className:"btn small",textContent:words,disabled:off,onclick(){listAt=n;drawChart();fit()}});
+ const zoomTo=(f)=>openChart(`${s.g}/${s.k}/${midnight(f)}-${midnight(f,1)}`),long=seenChart.b-seenChart.a>2*DAY,sub=s.zoom?[el("span",{className:"stat",textContent:dayAt(seenChart.a,{weekday:"long",month:"long",day:"numeric"})})]:[];
+ box.replaceChildren(whereBar(s,...sub),el("div",{className:"sums"},...names.slice(0,kiosk?3:4).map(([v,n])=>el("div",{className:"tile"},el("span",{className:"key block",style:"--c:"+stateColor(v),textContent:v}),el("b",{textContent:share(n)}),el("span",{className:"stat",textContent:said(n)})))),el("div",{className:"tile sheet"},bar,axis,el("div",{className:"grow"},el("table",{className:"days-by"},el("tbody",{},...rows.slice(listAt,listAt+room).map(([f,t,v])=>el("tr",long?{onclick:()=>zoomTo(f)}:{},el("td",{},el("span",{className:"key block",style:"--c:"+stateColor(v),textContent:v})),el("td",{textContent:f<=seenChart.a?"Since before":dayAt(f,innerWidth<600?undefined:{weekday:"short",month:"short",day:"numeric"})+", "+clockAt(f)}),el("td",{textContent:t>=seenChart.now-3?"Now, "+said(t-f):said(t-f)}))))),...(rows.length>room?[el("div",{style:"display:flex;align-items:center;gap:10px;margin:8px 6px 0"},turnTo("\u2039 Newer",listAt-room,!listAt),el("span",{className:"stat",style:"flex:1;text-align:center",textContent:`${listAt+1} to ${Math.min(rows.length,listAt+room)} of ${rows.length}`}),turnTo("Older \u203a",listAt+room,listAt+room>=rows.length))]:[]))))}
+addEventListener("resize",()=>document.querySelector("#charts .plot")?.redo?.());
+setInterval(()=>{if(document.hidden||resting)return;if(spot()&&!spot().zoom)loadChart()},60000);setInterval(trends,300000);
 // What each widget says: one main thing, then a few lines. Trouble comes first.
 const CARDS={
  weather(){const w=S.weather,r=w.reading,u=myUnit(),d=r?.days?.[0];if(!w.place)return null;if(!r)return{main:"--",lines:[[w.problem||"Getting the weather",w.problem?"hot":""]]};
@@ -3178,8 +3783,8 @@ const CARDS={
  pis(){const all=S.pis,own=!all.length,list=(own?[{name:here(),state:{system:S.system,devices:[],unit:"F"}}]:all).map(p=>{const s=p.state?.system;if(!s)return{n:3,name:p.name,say:/^Not answering/.test(p.error||"")?"Offline":/^(Reboot|Updat|Connect)/.test(p.error||"")?p.error.split(/[. ]/)[0]:"Check"};
    const hot=chipSteps(s.model)&&s.chip!=null?level(s.chip,chipSteps(s.model)):0,full=[["Storage",s.disk],["Memory",s.memory],["Busy",s.load]].map(([k,v])=>[k,v,[0,1,3][level(v,[75,90])]]).sort((a,b)=>b[2]-a[2])[0],down=s.projects.filter(x=>!x.running)[0],open=p.state.devices.find(d=>d.kind=="contact"&&d.value);
    return down?{n:3,name:p.name,say:down.name+" stopped"}:hot>1||hot&&hot>=full[2]?{n:hot,name:p.name,say:temp(s.chip,unit(p.state.unit))}:full[2]?{n:full[2],name:p.name,say:full[0]+" "+full[1]+"%"}:open?{n:1,name:p.name,say:open.name+" open"}:{n:0,name:p.name,say:s.chip==null?"Online":temp(s.chip,unit(p.state.unit))}});
-  const up=all.filter(p=>p.state).length,rows=list.map((x,i)=>({...x,i})).sort((a,b)=>b.n-a.n||a.i-b.i),most=rows.length>3?2:3;
-  return{name:"Raspberry Pis",main:own?"1 online":up==all.length?(up==1?"1 online":"All "+up+" online"):up+" of "+all.length+" online",long:true,lv:own||up==all.length?0:3,lines:[...rows.slice(0,most).map((x,i)=>[[x.name,x.say],"lv lv"+x.n,i>1?"less":""]),...(rows.length>most?[["And "+(rows.length-most)+" more","","less"]]:[])]}},
+  const up=all.filter(p=>p.state).length,rows=list.map((x,i)=>({...x,i,c:!own&&all.length>1&&known(`pi.${all[i].id}.chip`)?piColor("pi."+all[i].id):""})).sort((a,b)=>b.n-a.n||a.i-b.i),most=rows.length>3?2:3;
+  return{name:"Raspberry Pis",main:own?"1 online":up==all.length?(up==1?"1 online":"All "+up+" online"):up+" of "+all.length+" online",long:true,lv:own||up==all.length?0:3,lines:[...rows.slice(0,most).map((x,i)=>[[x.name,x.say],"lv lv"+x.n,i>1?"less":"",x.c]),...(rows.length>most?[["And "+(rows.length-most)+" more","","less"]]:[])]}},
  power(){const e=S.ecoflow,r=e?.reading,w=v=>v==null?"--":v+" W";if(!r)return{name:"EcoFlow",main:"--",lines:[[!e?"Tap to set it up":e.problem?"Can't be reached":"Waiting for a reading",e?.problem?"hot":""]]};const n=r.battery==null?0:r.battery<=10?3:r.battery<=20?1:0;
   return{name:"EcoFlow",main:r.battery==null?"--":r.battery+"%",lv:n,bar:r.battery,lines:[e.problem?["Last read at "+hours(e.at),"hot"]:[({charging:"Charging",discharging:"In use",idle:"Idle"}[r.way]||"")+(r.minutes?", "+lasts(r.minutes)+(r.way=="charging"?" to full":" left"):"")],["In "+w(r.in)+", out "+w(r.out),"","less"]]}},
  network(){const i=S.internet;return{name:"Internet",main:i.up==null?"--":i.up?"Up":"Down",lv:i.up==null?null:i.up?0:3,lines:[[i.up==null?"Checking":i.up?i.ms==null?"":"Response "+i.ms+" ms":{up:"The router still answers",down:"The router is down too",none:"No network connection"}[i.router]||"",i.up===false?"hot":""],[i.drop?"Dropped "+hours(i.drop).replace(/^[TY]o?(?=\w*day)/,x=>x.toLowerCase()):"No drops seen","","less"]]}},
@@ -3191,13 +3796,17 @@ const CARDS={
   const pictured=a.cameras.filter(c=>c.picture),low=a.cameras.filter(c=>c.battery!=null&&c.battery<=20&&!c.charging)[0],gone=a.cameras.filter(c=>c.online===false)[0],newest=pictured.reduce((x,c)=>!x||(c.newest||0)>(x.newest||0)?c:x,null),trouble=a.problem?"Can't be reached":gone?gone.name+" not connected":low?low.name+" battery "+low.battery+"%":"";
   if(!pictured.length)return{name:"Cameras",main:a.cameras.length+(a.cameras.length==1?" camera":" cameras"),long:true,lines:[[trouble||"No pictures yet",trouble?"hot":""]]};
   return{name:"Cameras",films:pictured.slice(0,pictured.length<4?pictured.length:4).map(c=>({id:c.id,name:c.name,picture:c.picture})),lines:[[trouble||(newest.at?newest.name+", "+hours(newest.at):newest.name),trouble?"hot":""]]}}};
+const LINES={weather:()=>["weather.temp"],pis:()=>S.pis.length?S.pis.map(p=>`pi.${p.id}.chip`):["pi.0.chip"],power:()=>["power.battery"],network:()=>["net.ms"],starlink:()=>["dish.down"],thermostat:()=>["heat.inside"]};
+// The lines of the Pis go between their names and what they say, and are left out where those meet.
+function between(b){const t=b.querySelector(":scope>.trend:has(.own)"),R=b.getBoundingClientRect(),f=R.width/b.offsetWidth;if(!t||!f)return;let a=.35*R.width,z=.7*R.width;for(const p of b.querySelectorAll(".pair")){const n=p.firstChild.getBoundingClientRect(),v=p.lastChild.getBoundingClientRect();if(!n.width)continue;a=Math.max(a,n.right-R.left+8*f);z=Math.min(z,v.left-R.left-8*f)}t.style.left=a/f+"px";t.style.width=Math.max(0,z-a)/f+"px";t.style.visibility=z-a<36*f?"hidden":""}
+const spaced=new ResizeObserver(all=>all.forEach(e=>between(e.target)));
 // The widgets stay in place and only what they say changes, so a tap is never lost.
-function cards(){const list=["weather",...S.tabs].filter(v=>shows(v)&&(v!="weather"||S.weather.place)),box=$("cards");if([...box.children].map(c=>c.dataset.v).join()!=list.join())box.replaceChildren(...list.map(v=>{const b=el("button",{className:"tile card",id:"card-"+v,onclick:()=>grow(v,true)});b.dataset.v=v;return b}));
+function cards(){const list=["weather",...S.tabs].filter(v=>shows(v)&&(v!="weather"||S.weather.place)),box=$("cards");if([...box.children].map(c=>c.dataset.v).join()!=list.join())box.replaceChildren(...list.map(v=>{const b=el("button",{className:"tile card",id:"card-"+v,onclick:()=>grow(v,true)});b.dataset.v=v;if(v=="pis")spaced.observe(b);return b}));
  box.className="n"+list.length+(list.length%2?" odd":"");
  for(const v of list){const c=CARDS[v](),b=$("card-"+v),key=JSON.stringify([c,S.names?.[v]]);b.classList.toggle("first",v=="pis");if(b.dataset.key==key)continue;b.dataset.key=key;
   if(c.films){b.replaceChildren(el("span",{className:"films f"+c.films.length},...c.films.map(x=>film(x,"card"))),el("span",{className:"over-film"},el("span",{className:"name"},icon(v),S.names?.[v]||c.name),el("span",{className:"lines"},el("span",{className:c.lines[0][1]||"stat",textContent:c.lines[0][0]}))));continue}
-  b.replaceChildren(el("span",{},...(c.sky?[skyIcon(c.sky)]:[]),el("span",{className:"name"},icon(v),S.names?.[v]||c.name||NAMES[v]),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
-   el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0]}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))))}}
+  const lines=S.settings.trends!==false&&LINES[v]&&trend(LINES[v]().filter(known));b.innerHTML=lines||"";b.append(el("span",{},...(c.sky?[skyIcon(c.sky)]:[]),el("span",{className:"name"},icon(v),S.names?.[v]||c.name||NAMES[v]),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
+   el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less,c])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0],...(c?{className:"mine",style:"--c:"+c}:{})}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))));if(v=="pis")between(b)}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
 function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
@@ -3248,7 +3857,7 @@ function idle(){if(!kiosk||!S?.settings)return false;const quiet=Date.now()-touc
  // Live video ends by itself after a few minutes, and the clock waits for that.
  if(standby&&!resting&&quiet>=standby*60000&&!Object.values(lives).some(v=>v.on)){shownNow=false;beginRest()}
  if(!after||S.screen.asleep||quiet<after*60000||Date.now()-slept<60000)return false;slept=Date.now();call("sleep",{on:true});return true}
-call("state");setInterval(()=>{if(!busy&&!idle())call("state")},2000);
+call("state").then(()=>{trends().then(loadChart)});setInterval(()=>{if(!busy&&!idle())call("state")},2000);
 </script></body></html>
 """
 
@@ -3259,9 +3868,10 @@ def main():
     load(THERMOSTAT_SAVE, thermostat)
     load(ARLO_SAVE, arlo)
     resume_all()
-    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    finally: history_close()
 
 if __name__ == "__main__": main()
 PYTHON
