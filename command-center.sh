@@ -794,7 +794,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.29"  # goes up with every release of this project
+VERSION = "1.30"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -2565,6 +2565,143 @@ def watch_newest():
         except Exception as error: print("newest versions:", error, flush=True)  # the last known ones stay
         time.sleep(NEWEST_EVERY)
 
+# ---- one button that updates every Pi ----
+ALL_WAIT, ALL_LIMIT = 2, 1800  # seconds between looks, and until it gives up on a Pi
+everyone = {"busy": False, "say": "", "rows": []}  # one row for each Pi: id, name, state and text
+
+def older(version, top):
+    numbers = lambda v: [int(n) for n in re.findall(r"\d+", v or "0")]
+    return numbers(version) < numbers(top)
+
+def update_all(_):
+    """Updates Control panel and Command center wherever there is a newer one. The Pis go side by side, and this Command center goes last, because it restarts."""
+    with lock:
+        if everyone["busy"]: raise Bad("All Pis are being updated already.")
+        everyone.update(busy=True, say="Looking for new versions", rows=[])
+        config.pop("all", None)
+    threading.Thread(target=run_all, daemon=True).start()
+
+def run_all():
+    own, say = None, ""
+    try:
+        try: check_newest()
+        except Exception as error:
+            print("newest versions:", error, flush=True)
+            say = "The project library can't be reached, so nothing was updated. Check the internet connection"
+            return
+        with lock:
+            tops, pis = dict(newest), list(config["pis"])
+            rows = [{"id": pi["id"], "name": pi["name"], "state": "running", "text": "Looking"} for pi in pis]
+            everyone.update(say="", rows=rows)
+        jobs = [threading.Thread(target=update_everything, args=(pi, row, tops), daemon=True) for pi, row in zip(pis, rows)]
+        for job in jobs: job.start()
+        for job in jobs: job.join()
+        if older(VERSION, tops.get(APP)):
+            own = next((row for row in rows if row.pop("own", False)), None)
+            if not own: own = {"id": 0, "name": socket.gethostname()}; rows.append(own)
+            problem = own.get("text") if own.get("state") == "failed" else None
+            own.update(state="running", text="Updating Command Center")
+            # Saved first, because the new version has to tell how it went.
+            keep_all({"top": tops[APP], "id": own["id"], "problem": problem})
+            begin(lambda: start_app_update(None))
+            follow_own()
+    except Bad as error:
+        if own: own.update(state="failed", text=str(error))
+    except Exception as error:  # never leave the button stuck
+        print("update all:", repr(error), flush=True)
+        say = "Something went wrong. Try again"
+    finally:
+        with lock: everyone.update(busy=False, say=say)
+        keep_all(None)
+
+def keep_all(own):
+    with lock:
+        config["all"] = {"at": time.time(), "own": own, "say": everyone["say"], "rows": [{k: row[k] for k in ("id", "name", "state", "text")} for row in everyone["rows"]]}
+        try: save(SAVE, config)
+        except OSError as error: print("could not save:", error, flush=True)
+
+def begin(start):
+    """An update right after another one can find the Pi still busy for a moment."""
+    for left in range(9, -1, -1):
+        try: return start()
+        except Bad as error:
+            if "busy" not in str(error) or not left: raise
+        time.sleep(ALL_WAIT)
+
+def update_everything(pi, row, tops):
+    """Control panel first, because it is what starts the update of Command center on that Pi."""
+    changed = False
+    try:
+        for app, part, path, name in (("control-panel", "app", "update-app", "Control Panel"), (APP, "center", "update-center", "Command Center")):
+            now = ask(pi, "state")["system"]
+            row["own"] = bool(now.get("id")) and now["id"] == machine()
+            if part == "center" and (row["own"] or not now.get("center")): continue
+            version = now.get("version") if part == "app" else now["center"].get("version")
+            if app not in tops or not older(version, tops[app]): continue
+            row["text"] = "Updating " + name
+            begin(lambda: ask(pi, path, {}))
+            if part == "app":
+                with lock: updating[pi["id"]] = time.monotonic()
+            follow(pi, part, tops[app])
+            changed = True
+        row.update(state="done", text="Updated" if changed else "Already up to date")
+    except Bad as error: row.update(state="failed", text=str(error))
+    except Exception as error:
+        print("update all:", pi["name"], repr(error), flush=True)
+        row.update(state="failed", text="Something went wrong. Try again")
+
+def judge(status, version, top):
+    """True when an update has ended well, False while it runs. Raises what went wrong."""
+    if status and status["state"] == "running": return False
+    if not older(version, top): return True
+    if status and status["state"] == "failed": raise Bad(status["text"])
+    raise Bad("The new version can't be downloaded yet. Try again in five minutes" if status and status["state"] == "done" else "The update stopped early. Try again")
+
+def follow(pi, part, top):
+    end = time.monotonic() + ALL_LIMIT
+    while time.monotonic() < end:
+        time.sleep(ALL_WAIT)
+        try: now = ask(pi, "state")["system"]
+        except Bad as error:  # it goes quiet while it restarts
+            if str(error).startswith(("The password", "Too many", "This ")): raise
+            continue
+        status = now.get(part)
+        if judge(status, now.get("version") if part == "app" else (status or {}).get("version"), top): return
+    raise Bad("The update is taking too long. Look at that Pi")
+
+def follow_own():
+    """How this Command center's own update went. The new version picks this up where the old one stopped."""
+    saved = config["all"]["own"]
+    row = next(r for r in everyone["rows"] if r["id"] == saved["id"])
+    end = time.monotonic() + ALL_LIMIT
+    while not judge(app_status(), VERSION, saved["top"]):
+        if time.monotonic() > end: raise Bad("The update is taking too long. Look at that Pi")
+        time.sleep(ALL_WAIT)
+    row.update(state="failed" if saved["problem"] else "done", text=saved["problem"] or "Updated")
+
+def resume_all():
+    saved = config.get("all")
+    if not saved: return
+    everyone.update(rows=saved["rows"], say=saved["say"], busy=bool(saved["own"]))
+    if not saved["own"]: return
+    def finish():
+        try: follow_own()
+        except Bad as error: next(r for r in everyone["rows"] if r["id"] == saved["own"]["id"]).update(state="failed", text=str(error))
+        with lock: everyone["busy"] = False
+        keep_all(None)
+    threading.Thread(target=finish, daemon=True).start()
+
+def all_state():
+    """Good news stays for ten minutes, and problems for a day."""
+    if everyone["busy"]: at = None
+    else:
+        saved = config.get("all")
+        if not saved: return {"busy": False, "say": "", "rows": [], "at": None}
+        bad = saved["say"] or any(row["state"] == "failed" for row in saved["rows"])
+        if time.time() - saved["at"] > (86400 if bad else 600): return {"busy": False, "say": "", "rows": [], "at": None}
+        at = time.strftime("%H:%M", time.localtime(saved["at"]))
+    return {"busy": everyone["busy"], "say": everyone["say"], "at": at, "rows": [{k: row[k] for k in ("id", "name", "state", "text")} for row in everyone["rows"]]}
+
 def state():
     own = system()
     remember(0, own)
@@ -2574,7 +2711,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
@@ -2594,13 +2731,13 @@ PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name
 [data-theme=space] header{background-image:linear-gradient(100deg,#171352,#3a1c63 60%,#123a66)}#sky{position:fixed;inset:0;z-index:-1;pointer-events:none}
 *{box-sizing:border-box;min-width:0}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.35 system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 header{background:var(--head);padding:10px 18px;display:flex;align-items:center;gap:18px;position:sticky;top:0;z-index:1}#time{font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}#date{flex:1}#host{font-size:12px;line-height:1;opacity:.72;max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-bottom:2px}#host:empty{display:none}
-main{padding:4px 14px 30px}.pi{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}.lv{font-weight:700;color:#6fdc97}.lv1{color:#ffd166}.lv2{color:#ff9d4d}.lv3{color:#ff7b7b}
+main{padding:4px 14px 30px}.pi,#everyone{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin:16px 4px 10px}h2{font-size:24px;margin:0}.stat{color:var(--soft);font-size:16px}.hot{color:#ffd166;font-weight:700}.lv{font-weight:700;color:#6fdc97}.lv1{color:#ffd166}.lv2{color:#ff9d4d}.lv3{color:#ff7b7b}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,180px),1fr));gap:12px}
 .tile{background:var(--tile);border-radius:14px;padding:14px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:38px;font-weight:800;line-height:1}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:var(--act)}
 .steps .big{font-size:22px;white-space:nowrap}.steps.heat .big{font-size:32px}@media(max-width:600px){.fit .steps.heat .big{font-size:22px}}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:700;min-height:48px;border:0;border-radius:10px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:var(--act)}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%;margin:0 0 -10px}#tabs button{font:inherit;font-weight:700;min-height:44px;padding:8px 16px;border:0;border-radius:10px 10px 0 0;background:var(--tab);color:var(--ink);cursor:pointer}#tabs button[aria-selected=true]{background:var(--bg);color:var(--ink)}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{padding:6px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{margin:0;flex-wrap:nowrap}.fit #tabs button{white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/var(--w,32)));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
-.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .view .opt .btn{min-width:calc((var(--tap) + 4px)/var(--z,1))}.fit .grid:not(.three,.opts,.days){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi{margin:10px 4px 8px}.fit .away{display:none!important}
+.fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .view .opt .btn{min-width:calc((var(--tap) + 4px)/var(--z,1))}.fit .grid:not(.three,.opts,.days){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi,.fit #everyone{margin:10px 4px 8px}.fit .away{display:none!important}
 .grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.fit .grid.opts{grid-template-columns:1fr 1fr}@media(max-width:600px) and (orientation:portrait){.fit .grid.opts{grid-template-columns:1fr}}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true],.opt .btn[aria-checked=true]{background:var(--act)}
 #dim #level{flex:0 1 210px;width:100%;min-width:0;min-height:0;height:calc(var(--tap,44px)/var(--z,1));padding:0;border:0;margin:0;background:none;appearance:none;touch-action:none;cursor:pointer}#level::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#ffffff73}#level::-webkit-slider-thumb{appearance:none;width:30px;height:30px;margin-top:-11px;border-radius:50%;background:#fff}#shade{position:fixed;inset:0;z-index:9;background:#000;opacity:0;pointer-events:none}#weather{text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}.days{grid-template-columns:repeat(5,1fr);margin-top:12px}.days .big{font-size:26px}.days .tile{min-height:104px;padding:12px}.sky::first-letter{text-transform:uppercase}.fit #weather{max-width:calc(100vw - 550px)}@media(max-width:760px){.fit.wx #date{display:none}.fit #weather{max-width:calc(100vw - 310px);margin-left:auto}}@media(max-width:600px){html:not(.fit) .days{grid-template-columns:1fr 1fr}}
 #pad{position:fixed;inset:0;z-index:8;background:#000b;display:grid;place-items:center}#pad>div{background:var(--tile);border-radius:14px;padding:min(16px,3vh);width:min(340px,94vw);display:grid;gap:min(10px,2vh)}#pad p{margin:0;font-size:min(16px,5vh)}#pad-code{font-size:min(34px,8vh);font-weight:800;letter-spacing:.2em;text-align:center;line-height:1}#keys-0-9{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#pad .btn{min-height:clamp(38px,11.8vh,54px);font-size:20px;padding:0}#pad .acts{flex-wrap:nowrap}#pad .acts .btn{flex:1}#pad-yes{background:var(--act)}#pad .btn:disabled{opacity:.4}
@@ -2777,6 +2914,11 @@ function updater(id,s){const p0=S.pis.find(p=>p.id==id),up=s.update,own=!id||S.s
  if(id&&!("app"in s))note("Install Control panel again on this Pi to get all the buttons");
  const buttons=[];if(up)buttons.push(sureButton(id,"update","Update System","Tap Again To Update"));for(const[n,a,path="update-app"]of apps)if(a)buttons.push(sureButton(n,path,"Update "+a.name.replace(/\b[a-z]/g,c=>c.toUpperCase()),"Tap Again To Update",id));if(s.reboot)buttons.push(sureButton(id,"reboot","Reboot","Tap Again To Reboot"));
  if(buttons.length)out.push(el("div",{className:"acts"},...buttons));return out}
+// One button for Control panel and Command center on every Pi. While it works, each Pi says how far it is.
+function everyone(){if(!S.pis.length)return[];const a=S.all||{rows:[]},bad=a.rows.filter(r=>r.state=="failed"),out=[],note=(t,hot)=>out.push(el("span",{className:hot?"hot":"stat",textContent:t}));
+ if(a.say)note(a.say,!a.busy);for(const r of a.busy?a.rows:bad)note(r.name+": "+r.text,r.state=="failed");
+ if(!a.busy){if(a.at&&!a.say&&!bad.length)note((a.rows.some(r=>r.text=="Updated")?"All Pis updated at ":"All Pis are up to date, checked at ")+hours(a.at));const b=sureButton("","update-all","Update All Pis","Tap Again To Update All",0,{});b.setAttribute("aria-label",b.textContent);out.push(el("div",{className:"acts"},b))}
+ return[el("div",{id:"everyone"},...out)]}
 // Chip limits in °C, checked against the Raspberry Pi documentation (frequency management and
 // cooling) in December 2026. The first match wins. A model that is not here gets no colors.
 const HARDWARE=[
@@ -2982,7 +3124,7 @@ function cards(){const list=["weather",...S.tabs].filter(v=>shows(v)&&(v!="weath
   b.replaceChildren(el("span",{},el("span",{className:"name",textContent:S.names?.[v]||c.name||NAMES[v]}),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0]}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))))}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;sayWeather();const key=JSON.stringify([S.newest,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=[];let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;sayWeather();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
@@ -3018,9 +3160,10 @@ def main():
     load(INTERNET_SAVE, internet)
     load(THERMOSTAT_SAVE, thermostat)
     load(ARLO_SAVE, arlo)
+    resume_all()
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    serve(PAGE, state, {"add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
 
 if __name__ == "__main__": main()
 PYTHON
