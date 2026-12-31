@@ -681,6 +681,199 @@ remove_wifi() {
   rm -f /opt/pi-library/wifi-helper.py
 }
 
+# Starting without the desktop. It is off until you turn it on, and only a fixed script can change it.
+install_boot() {
+  root_script center-boot.sh <<'BOOT'
+#!/usr/bin/env bash
+# Chooses what this Pi shows when it starts: the desktop, or Command center without it. It reads
+# one word, ignores anything else, and answers "ok" or the reason it will not. It never touches SSH.
+set -uo pipefail
+conf="${LIGHTDM_CONF:-/etc/lightdm/lightdm.conf}" etc="${LIBRARY_ETC:-/etc/pi-library}"
+accounts="${ACCOUNTS:-/var/lib/AccountsService/users}" sessions="${SESSIONS:-/usr/share/wayland-sessions}"
+mine=pi-command-center
+owner=$(cat "$etc/command-center.owner" 2>/dev/null || true)
+[ -n "$owner" ] || { echo "Install Command center again on this Pi first."; exit 0; }
+
+# The last line that counts for a setting, as LightDM reads it. One with # in front does not count.
+value() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$conf" 2>/dev/null | tail -n 1; }
+choose() {  # session name
+  cp -p "$conf" "$conf.pi-library" &&  # a copy first, so that a full disk can't leave half a file
+    sed -i "s/^[[:space:]]*autologin-session[[:space:]]*=.*/autologin-session=$1/" "$conf.pi-library" &&
+    [ "$(sed -n 's/^autologin-session=//p' "$conf.pi-library" | tail -n 1)" = "$1" ] &&
+    sync "$conf.pi-library" && mv "$conf.pi-library" "$conf" && return 0
+  rm -f "$conf.pi-library"
+  echo "The start-up setting could not be saved. Is the storage full?"
+  return 1
+}
+
+word=
+IFS= read -r -t 2 -n 16 word || true
+case "$word" in
+  on)
+    if [ "$(value autologin-session)" = "$mine" ]; then echo ok; exit 0; fi
+    if [ ! -e "$sessions/$mine.desktop" ]; then echo "Install Command center again on this Pi first."; exit 0; fi
+    if [ "$(value autologin-user)" != "$owner" ]; then
+      echo "This Pi does not sign in to its desktop by itself. Turn on Desktop Autologin in raspi-config first."; exit 0
+    fi
+    now=$(value autologin-session)
+    if [ -z "$now" ] || [ ! -e "$sessions/$now.desktop" ]; then
+      echo "This Pi's desktop is not the kind this works with. It needs the normal Raspberry Pi desktop, with Wayland."; exit 0
+    fi
+    if ! { echo "$now" > "$etc/command-center.session.new" && mv "$etc/command-center.session.new" "$etc/command-center.session"; }; then
+      echo "The start-up setting could not be saved. Is the storage full?"; exit 0
+    fi
+    choose "$mine" || exit 0
+    echo ok ;;
+  off)
+    before=$(cat "$etc/command-center.session" 2>/dev/null || true)
+    if [ -z "$before" ] || [ ! -e "$sessions/$before.desktop" ]; then
+      before=rpd-labwc; [ -e "$sessions/$before.desktop" ] || before=LXDE-pi-labwc
+    fi
+    if [ "$(value autologin-session)" = "$mine" ]; then choose "$before" || exit 0; fi
+    # The sign-in screen remembers the last session too.
+    if grep -qsx "XSession=$mine" "$accounts/$owner"; then sed -i "s/^XSession=$mine\$/XSession=$before/" "$accounts/$owner"; fi
+    echo ok ;;
+  desktop)
+    # Ends only this account's own Command center window. Without the desktop under it, its session then opens the desktop.
+    pkill -TERM -u "$owner" -f '^[^ ]*labwc -m -s /opt/pi-library/center-screen.sh$' ||
+      pkill -TERM -u "$owner" -f 'user-data-dir=[^ ]*/pi-command-center( |$)' ||
+      { echo "Command Center is not open on this Pi's screen."; exit 0; }
+    echo ok ;;
+  *) echo "That is not one of the choices." ;;
+esac
+BOOT
+  root_script center-session.sh <<'SESSION'
+#!/usr/bin/env bash
+# What this Pi runs instead of the desktop when "Skip the desktop" is on: the same window manager,
+# with the same screen, touch and keyboard settings, but with Command center and nothing else.
+# When that ends, or can't start, the normal desktop opens.
+run="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pi-command-center"
+home="${XDG_CONFIG_HOME:-$HOME/.config}"
+desktop=$(cat /etc/pi-library/command-center.session 2>/dev/null)
+start=$(sed -n 's/^Exec=//p' "/usr/share/wayland-sessions/$desktop.desktop" 2>/dev/null | head -n 1)
+[ -n "$start" ] || start=/usr/bin/labwc-pi
+
+# The desktop's settings come along by links, but not its list of programs to start.
+rm -rf "$run"
+mkdir -p "$run/own/labwc" "$run/all/labwc"
+for file in rc.xml environment environment.d; do
+  if [ -e "$home/labwc/$file" ]; then ln -s "$home/labwc/$file" "$run/own/labwc/$file"; fi
+  if [ -e "/etc/xdg/labwc/$file" ]; then ln -s "/etc/xdg/labwc/$file" "$run/all/labwc/$file"; fi
+done
+export PI_CENTER_HOME="${XDG_CONFIG_HOME:-}" PI_CENTER_DIRS="${XDG_CONFIG_DIRS:-}"
+# shellcheck disable=SC2086  # the desktop's own command, with its words apart
+env XDG_CONFIG_HOME="$run/own" XDG_CONFIG_DIRS="$run/all" $start -s /opt/pi-library/center-screen.sh
+unset PI_CENTER_HOME PI_CENTER_DIRS
+
+# The desktop opens Command center on top by itself, but not this time.
+export PI_CENTER_DESKTOP=yes
+# shellcheck disable=SC2086
+exec $start
+SESSION
+  root_script center-screen.sh <<'SCREEN'
+#!/usr/bin/env bash
+# Runs inside the session without a desktop. When it is done, it ends that session, and the desktop opens.
+if [ -n "$PI_CENTER_HOME" ]; then export XDG_CONFIG_HOME="$PI_CENTER_HOME"; else unset XDG_CONFIG_HOME; fi
+if [ -n "$PI_CENTER_DIRS" ]; then export XDG_CONFIG_DIRS="$PI_CENTER_DIRS"; else unset XDG_CONFIG_DIRS; fi
+unset PI_CENTER_HOME PI_CENTER_DIRS
+if command -v kanshi >/dev/null; then kanshi & fi  # turns and sizes the screen the way you set it
+# Screen blanking, if you turned it on in the Pi's own settings.
+grep -hs '^swayidle ' "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/autostart" | sh &
+fast=0
+while [ "$fast" -lt 3 ]; do
+  began=$SECONDS
+  /usr/local/bin/pi-command-center --straight
+  case $? in 0|3) break ;; esac  # closed by you, or it never answered
+  # A crash: open it again, but not for ever.
+  if [ $((SECONDS - began)) -lt 60 ]; then fast=$((fast + 1)); else fast=0; fi
+  sleep 1
+done
+kill -TERM "$LABWC_PID"
+SCREEN
+  chmod 755 /opt/pi-library/center-session.sh /opt/pi-library/center-screen.sh
+  cat > /usr/local/bin/pi-boot <<'PROGRAM'
+#!/usr/bin/env bash
+# Chooses what this Pi shows when it starts, from any terminal, also over SSH:
+#   pi-boot center    straight into Command center, without the desktop
+#   pi-boot desktop   the desktop first, as usual
+#   pi-boot           says which one it is
+now() { if grep -qs '^[[:space:]]*autologin-session[[:space:]]*=[[:space:]]*pi-command-center[[:space:]]*$' /etc/lightdm/lightdm.conf; then echo "Next start: straight into Command center"; else echo "Next start: the desktop first"; fi; }
+case "${1:-}" in
+  center) word=on ;;
+  desktop) word=off ;;
+  "") now; exit ;;
+  *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac
+answer=$(echo "$word" | sudo bash /opt/pi-library/center-boot.sh)
+if [ "$answer" != ok ]; then echo "${answer:-That did not work.}" >&2; exit 1; fi
+now
+echo "It counts from the next restart:  sudo reboot"
+PROGRAM
+  chmod 755 /usr/local/bin/pi-boot
+  cat > /usr/share/wayland-sessions/pi-command-center.desktop <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Command center without the desktop
+Exec=/opt/pi-library/center-session.sh
+ENTRY
+  cat > /usr/share/applications/pi-command-center.desktop <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Command Center
+Comment=The dashboard for all your Pis
+Exec=/usr/local/bin/pi-command-center --now
+Icon=computer
+Terminal=false
+Categories=Utility;
+ENTRY
+  chmod 644 /usr/share/wayland-sessions/pi-command-center.desktop /usr/share/applications/pi-command-center.desktop
+  cat > /etc/systemd/system/pilibrary-boot.socket <<'UNIT'
+[Unit]
+Description=What this Pi shows when it starts, set from the Pi project library
+
+[Socket]
+ListenStream=/run/pi-library-boot.sock
+SocketGroup=pi-library
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
+UNIT
+  cat > /etc/systemd/system/pilibrary-boot@.service <<'UNIT'
+[Unit]
+Description=What this Pi shows when it starts, set from the Pi project library
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/center-boot.sh
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+CapabilityBoundingSet=CAP_KILL CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/lightdm /etc/pi-library -/var/lib/AccountsService
+UNIT
+  systemctl daemon-reload
+  systemctl enable pilibrary-boot.socket
+  systemctl restart pilibrary-boot.socket
+}
+# The normal desktop start comes back before anything it needs is removed.
+remove_boot() {
+  if [ -e /opt/pi-library/center-boot.sh ]; then
+    if [ "$(echo off | bash /opt/pi-library/center-boot.sh)" != ok ]; then
+      fail "the normal desktop start could not be put back, so nothing was removed. Is the storage full?"
+    fi
+  fi
+  remove_socket boot
+  rm -f /opt/pi-library/center-boot.sh /opt/pi-library/center-session.sh /opt/pi-library/center-screen.sh /usr/local/bin/pi-boot \
+    /usr/share/wayland-sessions/pi-command-center.desktop /usr/share/applications/pi-command-center.desktop /etc/pi-library/command-center.session
+}
+
 [ "$(id -u)" -eq 0 ] || exec sudo bash "$0" "$@"
 owner="${SUDO_USER:-root}"
 [ "$owner" != root ] || fail "run this from your normal account, not as root."
@@ -694,6 +887,7 @@ as_owner() { sudo -u "$owner" -H "$@"; }
 
 if [ "${1:-}" = --uninstall ]; then
   say "Removing it, with its list of Pis"
+  remove_boot
   remove_service
   remove_brightness
   remove_gps
@@ -703,6 +897,7 @@ if [ "${1:-}" = --uninstall ]; then
   as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
+  as_owner rm -f "$(as_owner xdg-user-dir DESKTOP 2>/dev/null || echo "$home/Desktop")/pi-command-center.desktop"
   say "Removed. The normal desktop is back after the next restart. The control panels on your other Pis are unchanged."
   exit 0
 fi
@@ -794,7 +989,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.36"  # goes up with every release of this project
+VERSION = "1.37"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -3037,6 +3232,50 @@ class Charts(Handler):
         self.json(*answer)
 Handler = Charts  # serve() uses this one
 
+# What this Pi shows when it starts. LightDM signs in by itself and opens the session named in its settings.
+LIGHTDM, BOOT_SOCKET, OWNER = "/etc/lightdm/lightdm.conf", RUN + "/pi-library-boot.sock", "/etc/pi-library/command-center.owner"
+
+def ssh_is_on():
+    """Whether anything on this Pi answers at the SSH port, from the kernel's own list."""
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(f"{NET_PROC}/{name}") as f: rows = [line.split() for line in f][1:]
+        except OSError: continue
+        if any(len(r) > 3 and r[1].endswith(":0016") and r[3] == "0A" for r in rows): return True
+    return False
+
+def boot_state():
+    """None on a Pi without a desktop, where there is nothing to skip."""
+    if not os.path.exists(BOOT_SOCKET): return None
+    try:
+        with open(LIGHTDM) as f: found = re.findall(r"^[ \t]*autologin-session[ \t]*=[ \t]*(.*?)[ \t]*$", f.read(), re.M)
+    except (OSError, ValueError): return None
+    try:
+        with open(OWNER) as f: who = f.read().strip()
+    except (OSError, ValueError): who = ""
+    return {"straight": found[-1:] == ["pi-command-center"], "ssh": ssh_is_on(), "login": f"{who or 'pi'}@{socket.gethostname()}.local"}
+
+def send_boot(word):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(8); s.connect(BOOT_SOCKET); s.sendall(f"{word}\n".encode()); answer = s.recv(500).decode(errors="replace").strip()
+    except OSError as error: raise Bad(f"The start-up setting could not be reached ({error.strerror or error}).")
+    if answer != "ok": raise Bad(answer or "That did not work.")
+
+def set_boot(q):
+    if type(q.get("straight")) is not bool: raise Bad("The desktop is either skipped or not.")
+    send_boot("on" if q["straight"] else "off")
+
+def open_desktop(_): send_boot("desktop")
+
+def once_online(job, limit=90):
+    """Runs a job that needs the network once there is one. The page itself does not wait, so the screen comes up sooner."""
+    def start():
+        end = time.monotonic() + limit
+        while default_route()[0] is None and time.monotonic() < end: time.sleep(1)
+        job()
+    return start
+
 LIBRARY = "https://raw.githubusercontent.com/danijuan4/pi-project-library/main/projects.json"
 NEWEST_EVERY = 900  # seconds
 newest = {}  # project id -> the newest version in the library
@@ -3198,7 +3437,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "boot": boot_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
@@ -3282,7 +3521,7 @@ html:not(.fit) .themes .btn{padding:10px 12px}[data-theme=midnight]{--link:#4ba3
  html:not(.fit,.widgets) header{gap:12px 10px}html:not(.fit,.widgets) #time{font-size:32px}html:not(.fit,.widgets) #weather{max-width:calc(100vw - 260px);padding:8px 12px;font-size:15px}html:not(.fit,.widgets) #tabs{margin:0 -18px;padding:0 18px;width:100vw;flex-basis:100vw;background:none;border-radius:0;gap:8px}html:not(.fit) #tabs button{flex:none;border-radius:22px;background:var(--tile);white-space:nowrap}html:not(.fit) #tabs button[aria-selected=true]{background:var(--act);color:var(--on)}}
 svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}svg .f{fill:currentColor}
 .ic{display:inline-grid;place-items:center;flex:none;--c:#8e8e93}.ic svg{width:100%;height:100%}
-.ic-pis{--c:#ff4f74}.ic-power{--c:#34c759}.ic-network,.ic-wifi{--c:#2f8fff}.ic-starlink,.ic-main{--c:#7471ff}.ic-thermostat,.ic-screen{--c:#ff9500}.ic-weather{--c:#35aee8}.ic-theme{--c:#bf5af2}.ic-units{--c:#ff5147}.ic-history{--c:#30b0c7}
+.ic-pis{--c:#ff4f74}.ic-power{--c:#34c759}.ic-network,.ic-wifi{--c:#2f8fff}.ic-starlink,.ic-main{--c:#7471ff}.ic-thermostat,.ic-screen{--c:#ff9500}.ic-weather{--c:#35aee8}.ic-theme{--c:#bf5af2}.ic-units{--c:#ff5147}.ic-history{--c:#30b0c7}.ic-boot{--c:#8e8e93}
 .card .name .ic{width:1.25em;height:1.25em;margin-right:.4em;vertical-align:-.24em;color:var(--c)}.over-film .name .ic{color:#fff}
 .item .ic{width:30px;height:30px;padding:5px;border-radius:8px;background:var(--c);color:#fff}.item b{font-weight:600}.fit .item{gap:8px;padding:6px 10px}.fit .item b{font-size:16px;letter-spacing:-.02em}.fit .item .stat{font-size:14px}.three:has(>:nth-child(2):last-child){grid-template-columns:1fr 1fr}.always.always{width:62px!important;font-size:14px;line-height:1.15}@media(orientation:landscape) and (min-width:601px){html:not(.fit) #cards.n7>#card-cameras{grid-column:span 2}}
 .sky-ic{position:absolute;right:min(14px,6cqw);top:min(12px,7cqh);width:min(40cqh,26cqw,84px);height:min(40cqh,26cqw,84px)}.card .sky-ic svg,.days .sky-ic svg{width:100%;height:100%}.sun{fill:#ffc21a;stroke:#ffc21a}.puff{fill:#b9cbe0;stroke:#b9cbe0}.drops{stroke:#4aa8ff}.flakes{stroke:#8fd0ff}.zap{fill:#ffc21a;stroke:none}.moon{fill:#c9cdf2;stroke:none}[data-theme=daylight] .puff{fill:#93a7be;stroke:#93a7be}
@@ -3349,7 +3588,7 @@ let opened="red",glassy=false;try{opened=localStorage.theme||"red";glassy=localS
 "use strict";
 // Our own icons, all on a 24 by 24 grid. They are drawn here, so a Pi needs no icon font.
 const ICONS={pis:'<rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9.5 2.5V6m5-3.5V6m-5 12v3.5m5-3.5v3.5M2.5 9.5H6m-3.5 5H6m12-5h3.5m-3.5 5h3.5"/>',power:'<path class="f" d="M13 2.5 5.5 13.5h5L10 21.5l8-11.5h-5.5z"/>',network:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',starlink:'<path class="f" d="M4 10a8 8 0 0 0 10 10z"/><path d="m9 15 4-4m1-5a5 5 0 0 1 4 4M14 2.5a8.5 8.5 0 0 1 7.5 7.5"/>',thermostat:'<path d="M9.5 5a2.5 2.5 0 0 1 5 0v8.6a4.3 4.3 0 1 1-5 0z"/><path d="M12 9v8"/>',cameras:'<rect class="f" x="2.5" y="6.5" width="13" height="11" rx="3"/><path class="f" d="m18 11 3.5-2.5v7L18 13z"/>',
- weather:'<path class="f" d="M7 18.5a4 4 0 0 1-.5-8A5.5 5.5 0 0 1 17 9.6a4.5 4.5 0 0 1-.5 8.9z"/>',main:'<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',wifi:'<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M6 13.2a8.5 8.5 0 0 1 12 0M9.3 16.6a3.9 3.9 0 0 1 5.4 0"/><path d="M12 19.8v.01"/>',screen:'<circle class="f" cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/>',history:'<path d="M3.5 3.5v17h17"/><path d="m7 15 4-4.500 3 2.500 5.500-7"/>',theme:'<path class="f" d="M12 3.5s6 6.3 6 10.3a6 6 0 0 1-12 0c0-4 6-10.3 6-10.3z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',units:'<circle cx="6.5" cy="7" r="2.5"/><path d="M20 9.5a5 5 0 1 0 0 6.5"/>'};
+ weather:'<path class="f" d="M7 18.5a4 4 0 0 1-.5-8A5.5 5.5 0 0 1 17 9.6a4.5 4.5 0 0 1-.5 8.9z"/>',main:'<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',wifi:'<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M6 13.2a8.5 8.5 0 0 1 12 0M9.3 16.6a3.9 3.9 0 0 1 5.4 0"/><path d="M12 19.8v.01"/>',screen:'<circle class="f" cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/>',history:'<path d="M3.5 3.5v17h17"/><path d="m7 15 4-4.500 3 2.500 5.500-7"/>',theme:'<path class="f" d="M12 3.5s6 6.3 6 10.3a6 6 0 0 1-12 0c0-4 6-10.3 6-10.3z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',boot:'<path d="M12 3v8"/><path d="M7 6.300a8 8 0 1 0 10 0"/>',units:'<circle cx="6.5" cy="7" r="2.5"/><path d="M20 9.5a5 5 0 1 0 0 6.5"/>'};
 const drawing=inside=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+inside+"</svg>",icon=k=>el("span",{className:"ic ic-"+k,innerHTML:drawing(ICONS[k]||ICONS.main)});
 const PUFF='<path class="puff" d="M7.5 18a3.6 3.6 0 0 1-.4-7.2 5 5 0 0 1 9.5-.9A4.1 4.1 0 0 1 16.3 18z"/>',HIGH='<path class="puff" d="M7.5 14.5a3.4 3.4 0 0 1-.4-6.8 5 5 0 0 1 9.5-.9 3.9 3.9 0 0 1-.3 7.7z"/>';
 function skyIcon(words){const w=(words||"").toLowerCase(),is=x=>x.test(w),sun='<circle class="sun" cx="12" cy="12" r="4.5"/><path class="sun" d="M12 2.5v1.8m0 15.4v1.8M2.5 12h1.8m15.4 0h1.8M5.3 5.3l1.3 1.3m10.8 10.8 1.3 1.3m0-13.4-1.3 1.3M6.6 17.4l-1.3 1.3"/>';
@@ -3435,7 +3674,7 @@ const rename=t=>openBoard({title:"New name, up to 20 letters. Leave it empty for
 // Settings: a list of topics, and each opens its own small page.
 const MINE=["pis","weather","power","network","starlink","thermostat","cameras","history"],PAGES=["power","network","starlink","thermostat","cameras"];
 const topics=()=>[["pis",nameOf("pis",true),()=>{const n=S.pis.length,on=S.pis.filter(p=>p.state).length;return n?on==n?"All online":on+" of "+n:"Add one"}],["main","Main Screen",()=>widgets?"Widgets":"Tabs"],["weather","Weather",()=>S.weather.zip_name?.split(",")[0]||S.weather.zip||(S.weather.gps?"GPS":"Not set up")],...(kiosk?[["wifi","Wi-Fi",()=>S.wifi?.networks?.find(n=>n.on)?.ssid||""]]:[]),
- ...S.tabs.filter(t=>PAGES.includes(t)).map(t=>[t,nameOf(t,true),()=>S.settings[t]?"On":"Off"]),...(kiosk?[["screen","Brightness",()=>S.screen?S.screen.level+"%":""]]:[]),["theme","Theme",()=>THEMES.find(([k])=>k==S.settings.theme)?.[1]||""],["clock","Clock",()=>S.settings.clock+" Hour"],["history","History",()=>S.settings.record===false?"Paused":"30 days"],["units","Temperatures",()=>"\u00b0"+unit("F")]];
+ ...S.tabs.filter(t=>PAGES.includes(t)).map(t=>[t,nameOf(t,true),()=>S.settings[t]?"On":"Off"]),...(kiosk?[["screen","Brightness",()=>S.screen?S.screen.level+"%":""]]:[]),["theme","Theme",()=>THEMES.find(([k])=>k==S.settings.theme)?.[1]||""],["clock","Clock",()=>S.settings.clock+" Hour"],["history","History",()=>S.settings.record===false?"Paused":"30 days"],["units","Temperatures",()=>"\u00b0"+unit("F")],...(S.boot?[["boot","Start-Up",()=>S.boot.straight?"Straight here":"Desktop first"]]:[])];
 function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt=(words,...k)=>{const seg=k.at(-1)=="seg"&&!!k.pop();return el("div",{className:"opt"},el("span",{textContent:words}),el("div",{className:seg?"seg":""},...k))},named=(b,label)=>{b.setAttribute("aria-label",label);return b},grid=(...k)=>[el("div",{className:"grid opts"},...k)],line=t=>el("p",{className:"stat",style:"margin:8px 4px;max-width:640px",textContent:t});
  const show=(name,words,label=words)=>{const on=S.settings[name],b=named(el("button",{className:"btn",textContent:on?"On":"Off",onclick:set(name,!on)}),label);b.setAttribute("role","switch");b.setAttribute("aria-checked",on);return opt(words,b)};
  const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=named(el("button",{className:"btn",textContent:t,onclick:set(name,value)}),words+": "+t);b.setAttribute("aria-pressed",value===now);return b}),"seg");
@@ -3450,6 +3689,10 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
   theme(){const all=el("div",{className:"grid themes"},...THEMES.map(([k,t])=>{const dot=el("span",{className:"dot"}),b=named(el("button",{className:"btn",onclick:set("theme",k)},dot,t),"Colors: "+t);dot.dataset.theme=k;b.setAttribute("aria-pressed",k==S.settings.theme);return b}));return[all,...grid(...(SKIES[S.settings.theme]?[show("motion","Moving background"),show("detail","Extra detail")]:[]),show("glass","Frosted glass")),line((SKIES[S.settings.theme]?"Glass and extra detail look":"Glass looks")+" best on an iPad or a Pi 5. On the screen of a Pi 3 "+(SKIES[S.settings.theme]?"they":"it")+" can feel slow.")]},
   clock:()=>[...grid(pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),...(kiosk?[pick("standby","Clock screen after (min)",S.settings.standby,[0,"Off"],[1,"1"],[5,"5"],[15,"15"]),opt("See the clock screen",el("button",{className:"btn",textContent:"Show Now",onclick:startRest}))]:[])),...(kiosk?[line("When nobody has touched this screen for a while, it shows a large clock, the weather and any problems. A touch brings the page back.")]:[])],
   history:()=>[...grid(show("record","Keep history"),show("trends","Small charts on the pages"),show("minutes","Extra detail")),...(T?.problem?[line(T.problem)]:[]),line("Every reading is kept for 30 days on "+here()+", with its low, average and high for each 5 minutes. Extra detail also keeps every minute of the last 7 days."),line("A tab that is off is not read, so it adds nothing to the history. The history also shows when doors opened and things moved, to anyone with this password."),el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"history-erase","Erase History","Tap Again To Erase"))],
+  boot(){const b=S.boot,on=b.straight,skip=named(el("button",{className:"btn",textContent:on?"On":"Off",onclick:()=>call("boot",{straight:!on})}),"Skip the desktop");skip.setAttribute("role","switch");skip.setAttribute("aria-checked",on);
+   return[...grid(opt("Skip the desktop",skip),...(kiosk?[opt("Desktop, until the next restart",el("button",{className:"btn",textContent:"Open Desktop",onclick:()=>call("desktop",{})}))]:[]),opt("Restart this Pi",sureButton(0,"reboot","Reboot","Tap Again To Reboot")),opt("Remote terminal (SSH)",el("span",{className:b.ssh?"stat":"hot",textContent:b.ssh?"On":"Off"}))),
+    line(on?"This Pi starts straight into Command Center. The desktop stays installed.":"This Pi starts its desktop first, then opens Command Center on top."),
+    el("p",{className:b.ssh?"stat":"hot",style:"margin:8px 4px;max-width:640px"},...(b.ssh?["To use its terminal from another device, either way: ",el("code",{textContent:"ssh "+b.login})]:["SSH is off, so you can't open a terminal on this Pi from another device that way."]))]},
   units:()=>[...grid(degrees()),line("Wind speed follows this too, in mph or km/h.")]};
  const page=t=>[...grid(show(t,widgets?"Show this widget":"Show this tab",nameOf(t,widgets)),opt("Name: "+nameOf(t,widgets),nameButton(t)),...(t=="thermostat"?[degrees()]:[]),...(t=="cameras"?[pick("live","Live video",S.settings.live||"full",["full","Full Screen"],["all","All"]),...(kiosk&&S.arlo?.signed?[opt("Arlo account",sureButton(0,"arlo-logout","Sign Out Of Arlo","Tap Again To Sign Out"))]:[])]:[])),
   ...(t=="network"&&kiosk?[el("div",{className:"menu"},item("wifi","Wi-Fi",S.wifi?.networks?.find(n=>n.on)?.ssid||"","to-wifi"))]:[]),
@@ -3844,7 +4087,7 @@ function cards(){const list=S.tabs.filter(shows),box=$("cards");if([...box.child
   const lines=S.settings.trends!==false&&LINES[v]&&trend(LINES[v]().filter(known));b.innerHTML=lines||"";b.append(el("span",{},el("span",{className:"name"},icon(v),S.names?.[v]||c.name||NAMES[v]),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less,c])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0],...(c?{className:"mine",style:"--c:"+c}:{})}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))));if(v=="pis")between(b)}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.boot,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
@@ -3904,18 +4147,23 @@ def main():
     load(THERMOSTAT_SAVE, thermostat)
     load(ARLO_SAVE, arlo)
     resume_all()
-    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo): threading.Thread(target=once_online(job), daemon=True).start()
+    for job in (watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep, "boot": set_boot, "desktop": open_desktop}, only_here=("desktop", "ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
     finally: history_close()
 
 if __name__ == "__main__": main()
 PYTHON
+# It waits for the network by itself, so that the screen does not have to.
+sed -i '/network-online.target/d' "/etc/systemd/system/pi-$id.service"
+systemctl daemon-reload
 remember_version
 
 # The pass for this Pi's own screen, pi-ecoflow, pi-ecobee and pi-arlo. Only your account can read it.
 as_owner mkdir -p "$home/.config/pi-library"
 as_owner chmod 700 "$home/.config/pi-library"
+# shellcheck disable=SC2016  # the inner bash fills it in
 printf '%s' "$token" | as_owner bash -c 'umask 077; cat > "$1"' - "$home/.config/pi-library/screen-token"
 cat > "$keys" <<'PROGRAM'
 #!/usr/bin/env python3
@@ -4072,22 +4320,54 @@ if command -v labwc >/dev/null; then
   if ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q chromium
   fi
-  cat > "$opener" <<'PROGRAM'
+  cat > "$opener.new" <<'PROGRAM'
 #!/usr/bin/env bash
-# Waits for the command center, then shows it full screen.
-until curl -fs http://localhost:8081/ >/dev/null; do sleep 2; done
-# Hands in this screen's pass from a private file, because other programs can see a command's words.
-start="$HOME/.config/pi-library/start.html"
-(umask 077; printf '<form id="f" method="post" action="http://localhost:8081/screen"><input type="hidden" name="token" value="%s"></form><script>f.submit()</script>' \
-  "$(cat "$HOME/.config/pi-library/screen-token")" > "$start")
+# Shows the command center full screen, once it answers. With --straight there is no desktop
+# under it, so it shows that it is starting, and gives up after two minutes (exit code 3).
+if [ "${1:-}" = "" ] && [ "${PI_CENTER_DESKTOP:-}" = yes ]; then exit 0; fi  # you asked for the desktop
+answers() { curl -fs --noproxy '*' --max-time 5 http://localhost:8081/ >/dev/null; }
+here="$HOME/.config/pi-library"
+start="$here/start.html"
 browser=$(command -v chromium || command -v chromium-browser)
-exec "$browser" --kiosk --noerrdialogs --disable-infobars --no-first-run --password-store=basic \
-  --ozone-platform=wayland --user-data-dir="$HOME/.config/pi-command-center" "file://$start"
+show() {
+  "$browser" --kiosk --noerrdialogs --disable-infobars --no-first-run --password-store=basic \
+    --ozone-platform=wayland --user-data-dir="$HOME/.config/pi-command-center" "file://$start"
+}
+# Hands in this screen's pass from a private file, because other programs can see a command's words.
+page() {  # what happens once the page is open
+  (umask 077; printf '<!DOCTYPE html><meta charset="utf-8"><title>Command Center</title><body style="margin:0;height:100vh;display:grid;place-content:center;background:#000;color:#cfd6e6;font:26px system-ui,sans-serif">%s<form id="f" method="post" action="http://localhost:8081/screen"><input type="hidden" name="token" value="%s"></form><script>%s</script>' \
+    "$1" "$(cat "$here/screen-token")" "$2" > "$start")
+}
+if [ "${1:-}" != --straight ]; then
+  until answers; do sleep 2; done
+  page "" "f.submit()"
+  show; exit
+fi
+rm -f "$here/ready.js"
+# The browser opens while the command center is still starting. The page asks for a small file next to it until it is there.
+page "Starting Command Center" 'const look=()=>{const s=document.createElement("script");s.src="ready.js?"+Date.now();s.onload=()=>f.submit();s.onerror=()=>{s.remove();setTimeout(look,400)};document.body.append(s)};look()'
+show &
+window=$!
+end=$((SECONDS + ${PI_CENTER_WAIT:-120}))
+until answers; do
+  if [ "$SECONDS" -ge "$end" ]; then kill "$window"; wait "$window"; exit 3; fi
+  if ! kill -0 "$window" 2>/dev/null; then wait "$window"; exit; fi
+  sleep .5
+done
+: > "$here/ready.js"
+wait "$window"
 PROGRAM
-  chmod 755 "$opener"
+  chmod 755 "$opener.new"
+  mv "$opener.new" "$opener"  # a new file, because the old one may be running
   as_owner mkdir -p "$(dirname "$autostart")"
   as_owner touch "$autostart"
   grep -q pi-command-center "$autostart" || echo "$opener &" >> "$autostart"
+  # Only where the desktop signs in through LightDM, as on Raspberry Pi OS.
+  if [ -e /etc/lightdm/lightdm.conf ] && [ -d /usr/share/wayland-sessions ]; then
+    install_boot
+    folder=$(as_owner xdg-user-dir DESKTOP 2>/dev/null || echo "$home/Desktop")
+    if [ -d "$folder" ]; then as_owner cp /usr/share/applications/pi-command-center.desktop "$folder/"; fi
+  fi
 fi
 
 cat <<DONE
