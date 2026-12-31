@@ -794,7 +794,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.34"  # goes up with every release of this project
+VERSION = "1.35"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1920,6 +1920,10 @@ def until_words(event, now):
     if ends - at > 3e7: return "never"
     return None if ends <= at else ("" if event["endDate"] == now[:10] else time.strftime("%A " if ends - at < 6 * 86400 else "%B %d ", time.localtime(ends))) + event["endTime"][:5]
 
+def heat_message(a):
+    """A name for one message from ecobee. A later reminder has another date, so it gets another name."""
+    return hashlib.sha256(json.dumps([str(a.get(k) or "") for k in ("acknowledgeRef", "date", "time")] + ([] if a.get("acknowledgeRef") else [str(a["text"])])).encode()).hexdigest()[:16]
+
 def heat_reading(t):
     """One thermostat from ecobee's answer. Temperatures there are tenths of a °F."""
     now, own, plan = t["runtime"], t["settings"], t.get("program") or {}
@@ -1933,13 +1937,13 @@ def heat_reading(t):
     doing = "extra" if "auxHeat" in running and own.get("hasHeatPump") else "heating" if "heatPump" in running or "auxHeat" in running else "cooling" if "compCool" in running else "fan" if "fan" in running.split(",") else "idle"
     heats, cools, mode = bool(own.get("heatStages") or own.get("hasHeatPump")), bool(own.get("coolStages")), HEAT_MODES.get(own.get("hvacMode"))
     modes = [m for m, on in (("heat", heats), ("cool", cools), ("auto", heats and cools and own.get("autoHeatCoolFeatureEnabled") is not False), ("aux", mode == "aux"), ("off", True)) if on or m == mode]
-    alert = next((a for a in t.get("alerts") or [] if a.get("text") and a.get("acknowledgement", "unacknowledged") == "unacknowledged"), None)
+    alerts = [a for a in t.get("alerts") or [] if a.get("text") and a.get("acknowledgement", "unacknowledged") == "unacknowledged"]
     limit = lambda key, other: number(own, key) or other
     return {"id": str(t["identifier"]), "name": str(t.get("name") or "ecobee")[:40], "connected": now.get("connected") is not False, "mode": mode, "modes": modes, "inside": number(now, "actualTemperature"),
             "humidity": now["actualHumidity"] if type(now.get("actualHumidity")) is int and 0 <= now["actualHumidity"] <= 100 else None, "heat": number(now, "desiredHeat"), "cool": number(now, "desiredCool"),
             "doing": doing, "comfort": comfort, "comforts": [{"ref": str(c["climateRef"])[:40], "name": str(c["name"])[:20], "heat": number(c, "heatTemp"), "cool": number(c, "coolTemp")} for c in climates[:5]],
             "hold": None if not event else "vacation" if kind == "vacation" else "hold", "until": until_words(event, t.get("thermostatTime")) if event else None, "fan": now["desiredFanMode"] if now.get("desiredFanMode") in ("on", "auto") else None,
-            "alert": str(alert["text"])[:140] if alert else None, "gap": number(own, "heatCoolMinDelta") or 0, "limits": {"heat": (limit("heatRangeLow", 45), limit("heatRangeHigh", 79)), "cool": (limit("coolRangeLow", 65), limit("coolRangeHigh", 92))},
+            "alerts": [{"ref": heat_message(a), "text": str(a["text"])[:140]} for a in alerts], "gap": number(own, "heatCoolMinDelta") or 0, "limits": {"heat": (limit("heatRangeLow", 45), limit("heatRangeHigh", 79)), "cool": (limit("coolRangeLow", 65), limit("coolRangeHigh", 92))},
             "keep": {"useEndTime2hour": {"holdType": "holdHours", "holdHours": 2}, "useEndTime4hour": {"holdType": "holdHours", "holdHours": 4}, "indefinite": {"holdType": "indefinite"}}.get(own.get("holdAction"), {"holdType": "nextTransition"})}
 
 def look_at_thermostat(new=False):
@@ -2039,6 +2043,14 @@ def pick_thermostat(q):
         if not any(t["id"] == q.get("id") for t in heat_seen["all"]): raise Bad("That thermostat is no longer here.")
         thermostat["id"] = q["id"]; heat_wish.clear(); save(THERMOSTAT_SAVE, thermostat)
 
+def dismiss_message(q):
+    """Hides one message on this Command center. ecobee isn't told, so its app and the thermostat still have it."""
+    ref = q.get("ref")
+    with lock:
+        if not any(a["ref"] == ref for t in heat_seen["all"] for a in t["alerts"]): return  # it is gone already
+        thermostat["dismissed"] = ([r for r in thermostat.get("dismissed", []) if r != ref] + [ref])[-50:]
+        save(THERMOSTAT_SAVE, thermostat)
+
 def set_thermostat(q):
     """One change: the mode, a temperature in °C, a comfort setting, the fan, or back to the schedule."""
     what, value = q.get("what"), q.get("value")
@@ -2086,7 +2098,7 @@ def thermostat_state():
     with lock:
         now, celsius = heat_now(), lambda f: None if f is None else round((f - 32) * 5 / 9, 2)
         if heat_login and time.monotonic() > heat_login["until"]: heat_login.clear()
-        reading = now and {**{k: now[k] for k in ("connected", "mode", "modes", "humidity", "doing", "comfort", "hold", "until", "fan", "alert")}, "comforts": [{k: c[k] for k in ("ref", "name")} for c in now["comforts"]], **{k: celsius(now[k]) for k in ("inside", "heat", "cool")},
+        reading = now and {**{k: now[k] for k in ("connected", "mode", "modes", "humidity", "doing", "comfort", "hold", "until", "fan")}, "alert": next((a for a in now["alerts"] if a["ref"] not in thermostat.get("dismissed", [])), None), "comforts": [{k: c[k] for k in ("ref", "name")} for c in now["comforts"]], **{k: celsius(now[k]) for k in ("inside", "heat", "cool")},
                            "target": celsius(now["cool"] if now["mode"] == "cool" else now["heat"]) if now["mode"] in ("heat", "cool", "aux") else None}
         return {"signed": bool(thermostat.get("token")) and not heat_seen["busy"], "code": heat_login.get("by"), "name": now["name"] if now else "ecobee", "reading": reading, "problem": None if now else heat_seen["problem"], "busy": heat_seen["busy"], "note": heat_seen["note"],
                 "others": [{"id": t["id"], "name": t["name"], "on": t["id"] == thermostat.get("id")} for t in heat_seen["all"]] if len(heat_seen["all"]) > 1 else []}
@@ -3208,7 +3220,7 @@ main{padding:4px 14px 30px}.pi,#everyone{display:flex;flex-wrap:wrap;align-items
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,180px),1fr));gap:12px}
 .tile{background:var(--tile);border-radius:var(--round);box-shadow:inset 0 0 0 1px var(--edge);padding:14px 16px;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow-wrap:anywhere;font-size:18px;text-align:left}
 .big{font-size:36px;font-weight:700;letter-spacing:-.03em;line-height:1.05}button.tile{border:0;color:var(--ink);font:inherit;cursor:pointer}button.tile[aria-pressed=true]{background:var(--act);color:var(--on)}
-.steps .big{font-size:22px;white-space:nowrap}.steps.heat .big{font-size:32px}@media(max-width:600px){.fit .steps.heat .big{font-size:22px}}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:600;min-height:46px;border:0;border-radius:13px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
+.steps .big{font-size:22px;white-space:nowrap}.opt.memo{margin:4px 4px 12px;flex-wrap:nowrap}.opt.memo>div{flex:none}.steps.heat .big{font-size:32px}@media(max-width:600px){.fit .steps.heat .big{font-size:22px}}.steps{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;text-align:center;gap:6px}.btn{font:inherit;font-weight:600;min-height:46px;border:0;border-radius:13px;background:var(--off);color:var(--ink);cursor:pointer;padding:8px 14px}
 .on .btn{background:var(--act);color:var(--on)}.acts{display:flex;flex-wrap:wrap;gap:10px;flex-basis:100%}#tabs{display:flex;gap:4px;flex-basis:100%;padding:3px;border-radius:15px;background:var(--fill);overflow-x:auto;scrollbar-width:none}#tabs::-webkit-scrollbar{display:none}#tabs button{flex:1 0 auto;font:inherit;font-weight:600;min-height:44px;padding:8px 16px;border:0;border-radius:12px;background:none;color:var(--ink);cursor:pointer}#tabs button[aria-selected=true]{background:var(--thumb);box-shadow:0 1px 4px #0003}header{flex-wrap:wrap}@media(min-width:600px){.three{grid-template-columns:repeat(3,1fr)}}html.fit,.fit body{height:100%;overflow:clip}.fit body{display:flex;flex-direction:column}.fit header{background:none;padding:7px 14px 0;gap:4px 14px;flex:none}.fit #time{font-size:min(30px,7.5vh)}.fit header .btn{min-height:var(--tap);padding:4px 14px}.fit #tabs{gap:2px;padding:2px;overflow:hidden}.fit #tabs button{flex:1 1 auto;white-space:nowrap;font-size:min(17px,calc((100vw - 96px)/var(--w,32)));padding:4px min(14px,1.6vw);min-height:var(--tap)}html.fit{--tap:clamp(38px,9.2vh,44px)}
 .fit main{flex:1;min-height:0;padding:0 12px 8px;overflow:clip}.fit .view{zoom:var(--z,1)}.fit .view .btn{min-width:calc(var(--tap)/var(--z,1));min-height:calc(var(--tap)/var(--z,1))}.fit .view .opt .btn{min-width:calc((var(--tap) + 4px)/var(--z,1))}.fit .grid:not(.three,.opts,.days){grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(92px + 88px/var(--z,1))),1fr))}.fit .steps{grid-template-columns:calc(var(--tap)/var(--z,1)) 1fr calc(var(--tap)/var(--z,1))}.fit .pi,.fit #everyone{margin:10px 4px 8px}.fit .away{display:none!important}
 .grid.opts{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:6px 28px;margin:12px 4px}.opt{display:flex;justify-content:space-between;align-items:center;gap:14px;font-size:18px}.opt>div{display:flex;gap:6px;flex:none}.fit .grid.opts{grid-template-columns:1fr 1fr}@media(max-width:600px) and (orientation:portrait){.fit .grid.opts{grid-template-columns:1fr}}.opt.wide{grid-column:1/-1;flex-wrap:wrap}.opt.wide>div{flex-wrap:wrap;flex:0 1 auto}.opt .btn{min-width:56px;padding:8px 12px}.opt .btn[aria-pressed=true]{background:var(--act);color:var(--on)}
@@ -3552,7 +3564,7 @@ function heating(){const t=S.thermostat;if(!t)return[];const u=myUnit(),r=t.read
  const turn=(what,name,cls)=>{const now=aim?.what==what?aim.value:r[what],step=n=>{const b=btn(n>0?"+":"\u2212",()=>{const c=aim?.what==what?aim.value:r[what],v=u=="F"?(Math.round(c*9/5+32)+n-32)*5/9:Math.round(c*2)/2+n*.5;if(aim&&aim.what!=what)flushAim();clearTimeout(aim?.timer);aim={what,value:Math.round(Math.max(7,Math.min(33.4,v))*100)/100,timer:setTimeout(flushAim,900)};shown="";draw()},name+(n>0?" warmer":" cooler"));if(now==null)b.disabled=true;return b};
   return el("div",{className:"tile"},tap(el("span",{className:"own-line",textContent:name}),"heat."+what),el("div",{className:"steps heat"},step(-1),tap(el("span",{className:"big",textContent:now==null?"--":u=="C"?now.toFixed(1)+"\u00b0C":deg(now)}),"heat."+what,false),step(1)))};
  const T=s=>s[0].toUpperCase()+s.slice(1),row=(words,...k)=>el("div",{className:"opt wide"},tap(el("span",{textContent:words}),"heat."+words.toLowerCase()),el("div",{},...k)),choice=(what,value,on,label,name=T(value))=>{const b=btn(name,()=>send(what,value),label+": "+name);b.setAttribute("aria-pressed",on);return b};
- return[head(t.name,...said,tap(note(status),"heat.doing"),...(how?[note(how)]:[]),...(r.alert?[note(r.alert,true)]:[])),...pick,el("div",{className:"grid three"},dig(box("Inside",u=="C"&&r.inside!=null?r.inside.toFixed(1)+"\u00b0C":deg(r.inside),r.humidity==null?"":"Humidity "+Math.round(r.humidity)+"%","humidity"),"heat.inside"),...(r.mode=="auto"?[turn("heat","Heat to"),turn("cool","Cool to")]:r.mode=="off"?[box("Set to","Off","No heating or cooling")]:[turn("target",r.mode=="cool"?"Cool to":"Heat to")])),
+ return[head(t.name,...said,tap(note(status),"heat.doing"),...(how?[note(how)]:[])),...(r.alert?[el("div",{className:"opt wide memo"},note(r.alert.text,true),el("div",{},btn("Dismiss",()=>call("thermostat-dismiss",{ref:r.alert.ref}),"Dismiss this message")))]:[]),...pick,el("div",{className:"grid three"},dig(box("Inside",u=="C"&&r.inside!=null?r.inside.toFixed(1)+"\u00b0C":deg(r.inside),r.humidity==null?"":"Humidity "+Math.round(r.humidity)+"%","humidity"),"heat.inside"),...(r.mode=="auto"?[turn("heat","Heat to"),turn("cool","Cool to")]:r.mode=="off"?[box("Set to","Off","No heating or cooling")]:[turn("target",r.mode=="cool"?"Cool to":"Heat to")])),
   el("div",{className:"grid opts"},row("Mode",...r.modes.map(m=>m=="off"&&r.mode!="off"?sureButton("","thermostat","Off","Tap Again To Turn Off",0,{what:"mode",value:"off"}):choice("mode",m,r.mode==m,"Mode",m=="aux"?"Aux Heat":T(m)))),
    ...(r.comforts.length?[row("Comfort",...r.comforts.map(c=>choice("comfort",c.ref,r.comfort==c.ref,"Comfort",c.name)),...(r.hold?[btn("Resume Schedule",()=>send("resume",true))]:[]))]:[]),...(r.fan?[row("Fan",choice("fan","auto",r.fan=="auto","Fan"),choice("fan","on",r.fan=="on","Fan"))]:[]))]}
 // The cameras. A picture is made smaller once, then drawn wherever it shows, so big ones don't slow a Pi 3 down.
@@ -3869,7 +3881,7 @@ def main():
     resume_all()
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
-    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep}, only_here=("ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
     finally: history_close()
 
 if __name__ == "__main__": main()
