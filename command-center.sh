@@ -747,6 +747,7 @@ BOOT
 # What this Pi runs instead of the desktop when "Skip the desktop" is on: the same window manager,
 # with the same screen, touch and keyboard settings, but with Command center and nothing else.
 # When that ends, or can't start, the normal desktop opens.
+logger -t pi-start "Start-up: signed in"
 run="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pi-command-center"
 home="${XDG_CONFIG_HOME:-$HOME/.config}"
 desktop=$(cat /etc/pi-library/command-center.session 2>/dev/null)
@@ -776,6 +777,7 @@ SESSION
 if [ -n "$PI_CENTER_HOME" ]; then export XDG_CONFIG_HOME="$PI_CENTER_HOME"; else unset XDG_CONFIG_HOME; fi
 if [ -n "$PI_CENTER_DIRS" ]; then export XDG_CONFIG_DIRS="$PI_CENTER_DIRS"; else unset XDG_CONFIG_DIRS; fi
 unset PI_CENTER_HOME PI_CENTER_DIRS
+logger -t pi-start "Start-up: the screen is ready"
 if command -v kanshi >/dev/null; then kanshi & fi  # turns and sizes the screen the way you set it
 # Screen blanking, if you turned it on in the Pi's own settings.
 grep -hs '^swayidle ' "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/autostart" | sh &
@@ -796,13 +798,26 @@ SCREEN
 # Chooses what this Pi shows when it starts, from any terminal, also over SSH:
 #   pi-boot center    straight into Command center, without the desktop
 #   pi-boot desktop   the desktop first, as usual
+#   pi-boot times     how many seconds each step of the last start took
 #   pi-boot           says which one it is
 now() { if grep -qs '^[[:space:]]*autologin-session[[:space:]]*=[[:space:]]*pi-command-center[[:space:]]*$' /etc/lightdm/lightdm.conf; then echo "Next start: straight into Command center"; else echo "Next start: the desktop first"; fi; }
 case "${1:-}" in
   center) word=on ;;
   desktop) word=off ;;
+  times)
+    echo "Seconds since Linux began to load:"
+    # The first time each step happened. Later ones are from updates and from opening it again.
+    journalctl -b -q --no-pager -o short-monotonic SYSLOG_IDENTIFIER=pi-start + _SYSTEMD_UNIT=pi-command-center.service |
+      sed -n 's/^\[ *\([0-9]*\)\.[0-9]*\].*Start-up: \(.*\)$/\1 \2/p' | awk '{s = $1; $1 = ""} !seen[$0]++ {printf "%5d %s\n", s, $0}'
+    main=$(systemctl show -P MainPID pi-command-center.service)
+    if [ "${main:-0}" -gt 0 ]; then
+      echo "Processor time Command center has used so far, in all and for its busiest jobs:"
+      ps -o time=,comm= -p "$main"
+      ps -L -o time=,comm= -p "$main" | sort -r | head -n 6
+    fi
+    exit ;;
   "") now; exit ;;
-  *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 answer=$(echo "$word" | sudo bash /opt/pi-library/center-boot.sh)
 if [ "$answer" != ok ]; then echo "${answer:-That did not work.}" >&2; exit 1; fi
@@ -858,7 +873,35 @@ ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/lightdm /etc/pi-library -/var/lib/AccountsService
 UNIT
+  # The browser is large, and a memory card is slow. Reading it while the rest still starts saves waiting later.
+  root_script warm-browser.sh <<'WARM'
+#!/usr/bin/env bash
+# Reads the browser's files once, so that they are in memory when the screen needs them. It changes nothing.
+grep -qs '^[[:space:]]*autologin-session[[:space:]]*=[[:space:]]*pi-command-center[[:space:]]*$' "${LIGHTDM_CONF:-/etc/lightdm/lightdm.conf}" || exit 0
+for folder in /usr/lib/chromium /usr/lib/chromium-browser; do
+  if [ -d "$folder" ]; then find "$folder" -maxdepth 1 -type f -size +64k ! -name '*crashpad*' -exec cat {} + > /dev/null; fi
+done
+echo "Start-up: the browser is in memory"
+WARM
+  cat > /etc/systemd/system/pilibrary-warm.service <<'UNIT'
+[Unit]
+Description=Browser files read early, for the Pi project library
+
+[Service]
+ExecStart=/bin/bash /opt/pi-library/warm-browser.sh
+SyslogIdentifier=pi-start
+DynamicUser=yes
+Nice=10
+IOSchedulingClass=idle
+CapabilityBoundingSet=
+PrivateNetwork=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
   systemctl daemon-reload
+  systemctl enable pilibrary-warm.service
   systemctl enable pilibrary-boot.socket
   systemctl restart pilibrary-boot.socket
 }
@@ -870,6 +913,8 @@ remove_boot() {
     fi
   fi
   remove_socket boot
+  systemctl disable --now pilibrary-warm.service 2>/dev/null || true
+  rm -f /etc/systemd/system/pilibrary-warm.service /opt/pi-library/warm-browser.sh
   rm -f /opt/pi-library/center-boot.sh /opt/pi-library/center-session.sh /opt/pi-library/center-screen.sh /usr/local/bin/pi-boot \
     /usr/share/wayland-sessions/pi-command-center.desktop /usr/share/applications/pi-command-center.desktop /etc/pi-library/command-center.session
 }
@@ -989,7 +1034,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.38"  # goes up with every release of this project
+VERSION = "1.39"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -3268,9 +3313,16 @@ def set_boot(q):
 
 def open_desktop(_): send_boot("desktop")
 
+def label(name):
+    """Names this thread for the system, so that pi-boot times can tell which job uses the processor."""
+    try:
+        with open(f"/proc/self/task/{threading.get_native_id()}/comm", "w") as f: f.write(name[:15])
+    except OSError: pass
+
 def once_online(job, limit=90):
     """Runs a job that needs the network once there is one. The page itself does not wait, so the screen comes up sooner."""
     def start():
+        label(job.__name__.removeprefix("watch_"))
         end = time.monotonic() + limit
         while default_route()[0] is None and time.monotonic() < end: time.sleep(1)
         job()
@@ -4155,6 +4207,12 @@ def main():
     for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo): threading.Thread(target=once_online(job), daemon=True).start()
     for job in (watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
+    unlock = Handler.unlock
+    def noted(self):
+        unlock(self)
+        print("Start-up: the page opens", flush=True)  # pi-boot times shows when
+    Handler.unlock = noted
+    print("Start-up: Command center runs", flush=True)
     try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep, "boot": set_boot, "desktop": open_desktop}, only_here=("desktop", "ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
     finally: history_close()
 
@@ -4336,6 +4394,7 @@ start="$here/start.html"
 browser=$(command -v chromium || command -v chromium-browser)
 show() {
   "$browser" --kiosk --noerrdialogs --disable-infobars --no-first-run --password-store=basic \
+    --disable-extensions --disable-background-networking --disable-component-update \
     --ozone-platform=wayland --user-data-dir="$HOME/.config/pi-command-center" "file://$start"
 }
 # Hands in this screen's pass from a private file, because other programs can see a command's words.
@@ -4351,6 +4410,7 @@ fi
 rm -f "$here/ready.js"
 # The browser opens while the command center is still starting. The page asks for a small file next to it until it is there.
 page "Starting Command Center" 'const look=()=>{const s=document.createElement("script");s.src="ready.js?"+Date.now();s.onload=()=>f.submit();s.onerror=()=>{s.remove();setTimeout(look,400)};document.body.append(s)};look()'
+logger -t pi-start "Start-up: the browser starts" || true
 show &
 window=$!
 end=$((SECONDS + ${PI_CENTER_WAIT:-120}))
