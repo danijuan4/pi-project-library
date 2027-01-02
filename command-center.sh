@@ -1035,7 +1035,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.40"  # goes up with every release of this project
+VERSION = "1.41"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -4692,7 +4692,7 @@ const ABOUT=/*ABOUT*/{
    "On your phone or computer, open account.apple.com, then Sign-In and Security, then App-Specific Passwords, and make one."
   ],
   "type": "pi-calendar icloud",
-  "steps2": "On this Pi's own screen, add iCloud here and type it in. Without a screen, connect with SSH and type the command below.",
+  "steps2": "On this Pi's own screen, add iCloud from the calendar and type it in. Without a screen, connect with SSH and type the command below.",
   "after": "Now revoke the password at account.apple.com, under Sign-In and Security."
  }
 }/*ABOUT*/;
@@ -4703,12 +4703,13 @@ async function fetchMine(){const key=S.calendars?.key||"";if(key==mineKey)return
 const eventsOn=d=>{const k=dayStamp(d);return mine.filter(e=>e.from.slice(0,10)<=k&&e.to.slice(0,10)>=k)},dayStamp=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
 // Your calendars: what is added, and what each service means for your privacy before you can add it.
 function ownPage(){const c=S.calendars,b=(t,f,go)=>el("button",{className:"btn"+(go?" go":""),textContent:t,onclick:f}),to=x=>()=>{own=x;paged="";calendar()},top=(t,back)=>el("div",{className:"cal-top"},el("h2",{textContent:t}),b("Back",to(back))),box=(...k)=>[el("div",{className:"tile own"},...k)],p=t=>el("p",{textContent:t}),hot=t=>el("p",{className:"hot",textContent:t}),[page,who]=own.split(":"),info=ABOUT[who];
- if(page=="risk")return box(top("Before you add "+info.name,"list"),p(info.how),...info.parts.flatMap(([h,lines])=>[el("h3",{textContent:h}),el("ul",{},...lines.map(x=>el("li",{textContent:x})))]),el("div",{className:"acts"},b("I Understand, Continue",who=="icloud"&&kiosk?icloudIn:to("how:"+who),true),b("Not Now",to("list"))));
+ if(page=="risk")return box(top("Before you add "+info.name,"list"),p(info.how),...info.parts.flatMap(([h,lines])=>[el("h3",{textContent:h}),el("ul",{},...lines.map(x=>el("li",{textContent:x})))]),el("div",{className:"acts"},b("I Understand, Continue",to("how:"+who),true),b("Not Now",to("list"))));
+ if(page=="how"&&who=="icloud"&&kiosk)return box(top("Add iCloud","list"),...info.steps.map((x,i)=>p(i+1+". "+x)),p(info.steps.length+1+". Type it in here. It has 16 letters. Your usual Apple password doesn't work here."),el("div",{className:"acts"},b("Type It In",icloudIn,true)));
  if(page=="how")return box(top("Add "+info.name,"list"),...[...info.steps,info.steps2].map((x,i)=>p(i+1+". "+x)),el("code",{style:"font-size:24px;font-weight:700",textContent:info.type}));
  return box(top("Your calendars",null),...(c.busy?[p(c.busy+"...")]:[]),...(c.note?[hot(c.note)]:[]),...(c.list.length?[]:[p("US holidays are always shown. Adding your own calendars is optional, and nothing connects until you do.")]),
   ...Object.entries(c.services).flatMap(([id,s])=>[el("div",{className:"row"},el("h3",{textContent:ABOUT[id].name}),...(s.on?[sureButton(id,"calendar-remove","Remove","Tap Again To Remove",0,{service:id})]:[]),...(!s.on||id=="google"?[b(s.on?"Add Another":"Add "+ABOUT[id].name,to("risk:"+id))]:[])),...(s.problem?[hot(s.problem)]:[]),
    ...c.list.filter(x=>x.service==id).map(x=>{const on=b(x.on?"Shown":"Hidden",()=>call("calendar-show",{id:x.id,on:!x.on}));on.setAttribute("aria-label",x.name+": "+on.textContent);on.setAttribute("aria-pressed",x.on);return el("div",{className:"row"},el("span",{},tint("span",x.id,"hue"),x.name),on)})]))}
-function icloudIn(){openBoard({title:"Email for your Apple Account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"App-specific password for "+email,secret:true,yes:"Add",ok:v=>/^[a-z]{16}$/.test(v.replace(/-/g,"")),done:async v=>{const good=await call("calendar-icloud",{email,password:v,understood:true});if(good){own="list";paged=""}return good}});return true}})}
+function icloudIn(){openBoard({title:"Email for your Apple Account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"App-specific password for "+email,secret:true,yes:"Add",ok:v=>v.length>0,done:async v=>{if(!/^[a-z]{16}$/i.test(v.replace(/[\s-]/g,""))){$("msg").textContent="That is not an app-specific password, which has 16 letters. Your usual Apple password doesn't work here. Make one at account.apple.com.";return false}const good=await call("calendar-icloud",{email,password:v,understood:true});if(good){own="list";paged="";calendar()}return good}});return true}})}
 function calendar(){const now=today(),y=(month||now).getFullYear(),m=(month||now).getMonth(),key=[dayKey(now),y,m,picked&&dayKey(picked),own,S.settings.clock,Date.now()<armed.until&&armed.key,JSON.stringify(S.calendars)].join("|")+mineKey;fetchMine();if(key==paged&&$("calendar").children.length)return;paged=key;if(own){const at=$("calendar").querySelector(".own")?.scrollTop;$("calendar").replaceChildren(...ownPage());if(at&&own==ownAt)$("calendar").querySelector(".own").scrollTop=at;ownAt=own;return}
  const turn=by=>()=>{const d=midday(y,m+by,1);picked=null;month=d.getFullYear()==now.getFullYear()&&d.getMonth()==now.getMonth()?null:d;calendar()},button=(t,label,f)=>{const b=el("button",{className:"btn",textContent:t,onclick:f});b.setAttribute("aria-label",label);return b},days=holidays(y).filter(([d])=>d.getMonth()==m),start=midday(y,m,1).getDay(),count=midday(y,m+1,0).getDate(),say=(d,o)=>d.toLocaleDateString("en-US",o);
  const cells=Array.from({length:Math.ceil((start+count)/7)*7},(_,i)=>{const n=i-start+1;if(n<1||n>count)return el("span");const d=midday(y,m,n),names=days.filter(([x])=>x.getDate()==n).map(x=>x[1]),its=eventsOn(d),e=el(S.calendars?.list.length?"button":"span",{className:(names.length?"feast":"")+(dayKey(d)==dayKey(now)?" today":"")},el("b",{textContent:n}));if(S.calendars?.list.length){e.className+=" plain"+(picked&&dayKey(d)==dayKey(picked)?" picked":"");e.onclick=()=>{picked=picked&&dayKey(d)==dayKey(picked)?null:d;calendar()};e.setAttribute("aria-label",say(d,{month:"long",day:"numeric"})+(its.length?", "+its.length+(its.length==1?" event":" events"):""));if(its.length)e.append(el("i",{},...[...new Set(its.map(x=>x.cal))].slice(0,3).map(x=>tint("u",x))))}if(names.length)e.title=names.join(", ");if(dayKey(d)==dayKey(now))e.setAttribute("aria-current","date");return e});
@@ -4993,7 +4994,7 @@ ABOUT = json.loads(r"""{
    "On your phone or computer, open account.apple.com, then Sign-In and Security, then App-Specific Passwords, and make one."
   ],
   "type": "pi-calendar icloud",
-  "steps2": "On this Pi's own screen, add iCloud here and type it in. Without a screen, connect with SSH and type the command below.",
+  "steps2": "On this Pi's own screen, add iCloud from the calendar and type it in. Without a screen, connect with SSH and type the command below.",
   "after": "Now revoke the password at account.apple.com, under Sign-In and Security."
  }
 }""")
