@@ -60,7 +60,7 @@
  {
   "id": "command-center-beta",
   "name": "Command center beta",
-  "version": "1.0",
+  "version": "1.1",
   "group": "Pins and sensors",
   "what": "A new look for the Command center, to try next to the regular one. Home shows one large card that you choose, and every page is one tap away: power, climate, network, your Pis and cameras. It reads the regular Command center on the same Pi, so there is nothing to sign in to again, and that version stays as it is. Charts, calendars and most settings are still in the regular version.",
   "need": "The regular Command center on the same Pi",
