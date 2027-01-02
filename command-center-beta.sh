@@ -403,7 +403,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.3"  # goes up with every release of this project
+VERSION = "1.4"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -707,8 +707,8 @@ def serve(page, state, actions, only_here=()):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a clean exit switches any pins off
     server.serve_forever()
 APP = "command-center-beta"
-import http.client
-# The beta reads nothing by itself. It asks the regular Command center on this Pi, as any signed-in
+import http.client, urllib.parse
+# Apart from the speed test, the beta reads nothing by itself. It asks the regular Command center on this Pi, as any signed-in
 # visitor could, so there is one set of sign-ins, one history, and one place that talks to your devices.
 CENTER = int(os.environ.get("CENTER_PORT", "8081"))
 # What this page may ask for. All of it also works for a signed-in phone on the regular version.
@@ -759,9 +759,113 @@ def center_state():
         return asked["state"]
 
 def state():
-    beta = {"version": VERSION, "app": app_status(), "port": CENTER}
+    beta = {"version": VERSION, "app": app_status(), "port": CENTER, "speed": {"agreed": speeds["agreed"], "list": speeds["list"][:5], "stage": testing["stage"], "bps": testing["bps"], "error": testing["error"]}}
     try: return {**center_state(), "beta": beta}
     except Away as error: return {"system": system(), "time": time.strftime("%H:%M"), "away": str(error), "beta": beta}
+
+# The internet speed test. It moves data to and from Cloudflare, only after you agreed to what the page
+# explains, and only when someone taps the button. The results stay on this Pi.
+SPEED_URL = os.environ.get("SPEED_URL", "https://speed.cloudflare.com")
+SPEED_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "speed.json")
+MOST = {"down": 200000000, "up": 60000000}  # bytes in one test
+speeds = {"agreed": False, "list": []}
+testing = {"stage": None, "bps": None, "error": None, "ended": -1e9}
+speed_lock = threading.Lock()
+
+class Enough(Exception): """This part of the test is over."""
+
+def speed_link():
+    where = urllib.parse.urlsplit(SPEED_URL)
+    kind = http.client.HTTPSConnection if where.scheme == "https" else http.client.HTTPConnection
+    return kind(where.hostname, where.port, timeout=10)
+
+def speed_answer(link):
+    answer = link.getresponse()
+    if answer.status in (401, 403, 429): raise Bad("Cloudflare refused the test for now. Try again later.")
+    if answer.status != 200: raise Bad(f"Cloudflare answered with an error ({answer.status}).")
+    return answer
+
+def response_time():
+    """The middle of several short requests on one connection, in ms."""
+    link, times = speed_link(), []
+    try:
+        for _ in range(9):
+            start = time.monotonic()
+            link.request("GET", "/__down?bytes=0")
+            answer = speed_answer(link)
+            took = (time.monotonic() - start) * 1000
+            answer.read()
+            busy = re.search(r"cfReqDur;dur=([0-9.]+)", answer.getheader("Server-Timing", ""))  # Cloudflare's own time
+            times.append(max(0, took - (float(busy[1]) if busy else 0)))
+    finally: link.close()
+    return round(sorted(times[1:])[4])  # the first one also opened the connection
+
+def transfer(way, seconds=8, skip=2):
+    """(bits a second, bytes) over four connections at once. The first seconds don't count, while it speeds up."""
+    moved, problems, count, over = [0], [], threading.Lock(), threading.Event()
+    def add(n):
+        with count: moved[0] += n
+        if moved[0] >= MOST[way]: over.set()
+        if over.is_set(): raise Enough
+    block = os.urandom(65536)
+    def body(size):
+        for at in range(0, size, len(block)):
+            part = block[:size - at]
+            yield part
+            add(len(part))
+    def work():
+        link = speed_link()
+        try:
+            while not over.is_set():
+                if way == "down":
+                    link.request("GET", "/__down?bytes=25000000")
+                    answer = speed_answer(link)
+                    while data := answer.read1(65536): add(len(data))
+                else:
+                    link.request("POST", "/__up?bytes=10000000", body(10000000), {"Content-Type": "application/octet-stream", "Content-Length": "10000000"})
+                    speed_answer(link).read()
+        except Enough: pass
+        except (Bad, OSError, http.client.HTTPException) as error: problems.append(error)
+        finally: link.close()
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(4)]
+    start = time.monotonic()
+    for worker in workers: worker.start()
+    first = None
+    while time.monotonic() - start < seconds and not over.is_set() and any(w.is_alive() for w in workers):
+        over.wait(.25)
+        now = time.monotonic()
+        if first is None and now - start >= skip: first = (now, moved[0])
+        if first and now > first[0]: testing["bps"] = round((moved[0] - first[1]) * 8 / (now - first[0]))
+    end, total = time.monotonic(), moved[0]
+    over.set()
+    for worker in workers: worker.join(12)
+    if problems and (len(problems) == 4 or not total):
+        raise problems[0] if isinstance(problems[0], Bad) else Bad("The connection to Cloudflare broke off. Check the internet, then try again.")
+    since, before = first if first and end - first[0] > .5 else (start, 0)
+    return round((total - before) * 8 / max(.001, end - since)), total
+
+def speed_test():
+    try:
+        ms = response_time()
+        testing["stage"] = "down"; down, used = transfer("down")
+        testing.update(stage="up", bps=None); up, sent = transfer("up")
+        speeds["list"] = [{"at": round(time.time()), "down": down, "up": up, "ms": ms, "used": used + sent}] + speeds["list"][:19]
+        save(SPEED_SAVE, speeds)
+    except Bad as error: testing["error"] = str(error)
+    except (OSError, http.client.HTTPException): testing["error"] = "Cloudflare can't be reached. Check the internet, then try again."
+    except Exception as error: testing["error"] = "The test stopped early."; print("Speed test:", repr(error), flush=True)
+    finally: testing.update(stage=None, bps=None, ended=time.monotonic())
+
+def start_speed_test(q):
+    with speed_lock:
+        if not speeds["agreed"]:
+            if q.get("agreed") is not True: raise Bad("Read what the speed test does first.")
+            speeds["agreed"] = True
+            save(SPEED_SAVE, speeds)
+        if testing["stage"]: raise Bad("A speed test is already running.")
+        if time.monotonic() - testing["ended"] < 15: raise Bad("Wait a few seconds before the next test.")
+        testing.update(stage="ms", bps=None, error=None)
+    threading.Thread(target=speed_test, daemon=True).start()
 
 class Passing(Handler):
     """The page's usual server, with history, camera pictures and live video passed on, behind the same sign-in."""
@@ -934,6 +1038,11 @@ table.days-by{width:100%;border-collapse:collapse;font-size:16px;font-variant-nu
 @media(max-width:600px){.fits .where{flex-wrap:wrap}.where .seg{width:100%}.where .seg .btn{flex:1;padding:4px 6px}.days-by .wide{display:none}html:not(.fits) .stepsx.heat{grid-template-columns:42px 1fr 42px;gap:2px}html:not(.fits) .stepsx.heat .btn{padding:0}html:not(.fits) .stepsx.heat .big{font-size:24px}.sheet .days-by{font-size:15px}.ramp{width:64px}.read{gap:4px 10px}}
 .where .seg .btn{font-size:15px}.plot .line2{fill:none}#charts h2{font-weight:700;letter-spacing:-.02em}
 .pr>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lead .pr{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) auto}.lead .rows{gap:.9rem;padding-top:.5rem}.short .lead .rows{gap:.35rem}
+.ctrls{display:flex;flex-direction:column;gap:.7rem;justify-content:space-evenly}.ctrls .row{min-height:0!important}.wide .list>.ctrls{flex:1}.ctrls .row>span:first-child{flex:none}
+.ctrls .seg{display:grid;grid-auto-flow:column;grid-auto-columns:auto;gap:.25rem;flex:1;max-width:82%}.ctrls .seg button{padding:0 .5rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctrls .seg.more5{grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr))}.tall .ctrls .seg{flex:none;width:100%;max-width:none}.tall .ctrls .row{gap:.3rem}
+.wide .ctrls .seg{min-width:0}.wide .two:has(.ctrls){grid-template-columns:1fr 1.3fr}.wide .ctrls .stack{flex-direction:column;align-items:stretch;gap:.2rem}.wide .ctrls .stack .seg{max-width:none;flex:none}.ctrls .more5 button{font-size:.95rem;padding:0 .25rem}.ctrls .hold span{flex:1!important}
+.tell{display:flex;flex-direction:column;gap:.9rem;justify-content:space-between}.tell>div:not(.acts){display:grid;grid-template-columns:1fr 1fr;gap:1rem}.tell div p{margin-top:.2rem;color:var(--d)}.tall .tell>div:not(.acts){grid-template-columns:1fr}.wide .tell{flex:0 1 auto}
+.speeds .fast{justify-content:center}.speeds .fast b{font-size:2.3rem;white-space:nowrap}.tall .speeds .fast b{font-size:2.1rem}.ran{display:grid;grid-template-columns:1.4fr 1fr 1fr .6fr;gap:.6rem;align-items:center;min-height:2.1rem;white-space:nowrap}.ran :last-child{text-align:right}.tall .ran{grid-template-columns:1fr auto;padding:.4rem 0;gap:.1rem .6rem;min-height:0}.tall .ran+.ran{border-top:1px solid color-mix(in srgb,var(--i) 13%,transparent)}
 </style></head><body><div id="paper"></div><canvas id="sky" hidden></canvas><canvas id="front" hidden></canvas><div id="app"><nav id="nav" aria-label="Pages"></nav><main><header id="top"></header><div id="view"></div></main></div><div id="toast" role="status" hidden></div>
 <script>
 const $=i=>document.getElementById(i),root=document.documentElement,keep=(k,v)=>{try{if(v===undefined)return localStorage["beta-"+k];localStorage["beta-"+k]=v}catch{}};
@@ -1060,7 +1169,7 @@ const CARD={
 const first=()=>[...(S.arlo?.signed?S.arlo.cameras:[])].sort((a,b)=>(b.newest||0)-(a.newest||0))[0];
 const hue=k=>"h-"+k+(k=="climate"&&S.thermostat?.reading?.doing=="cooling"?" cools":""),badge=k=>`<span class="name">${ic(k)}<span>${esc(nameOf(k))}</span></span>`;
 const card=(k,b)=>{if(k=="cameras"&&first())return camera(first(),"cameras",b?"lead":"");const html=CARD[k](b),busy=k=="climate"&&/heating|cooling|extra/.test(S.thermostat?.reading?.doing||"");return`<div class="card ${hue(k)} ${b?"lead":""} ${b&&k=="power"?"pow":""} ${busy?"glow":""}" role="button" tabindex="0" data-a="go:${k}" aria-label="Open ${esc(nameOf(k))}">${html.startsWith("<p")?badge(k):""}${html}</div>`};
-const pageOf=()=>({pi:"pis",notes:"home",colors:"settings",speed:"settings"}[st.page.split("/")[0]]??st.page.split("/")[0]);
+const pageOf=()=>({pi:"pis",notes:"home",colors:"settings",speed:"settings",nettest:"network"}[st.page.split("/")[0]]??st.page.split("/")[0]);
 const head=(t,x="",b=st.trail.length)=>`<div class="head">${b?'<button class="back" data-a="back" aria-label="Back">‹</button>':""}<h1>${I[pageOf()]&&!b?ic(pageOf()):""}${esc(t)}</h1>${x}</div>`,seg=(a,list,on,label)=>`<div class="seg" role="group" aria-label="${label}">${list.map(([v,n])=>`<button class="${v==on?"on":""}" aria-pressed="${v==on}" data-a="${a}:${esc(v)}">${esc(n)}</button>`).join("")}</div>`,empty=(t,p,x="")=>`<div class="empty"><h2>${t}</h2><p>${p}</p>${x}</div>`;
 // A step that can't be taken back at once needs a second tap within five seconds.
 const sure=(path,pi,words,again,cls="")=>{const k=path+":"+pi,on=st.sure==k;return`<button class="btn ${on?"hot":cls}" data-a="sure:${k}">${on?again:words}</button>`};
@@ -1079,12 +1188,12 @@ const PAGE={
   const day=k=>Charts.dayWh(k),made=day("solar"),used=day("out");return head(nameOf("power"),`<span class="more" ${tapTo("power.in")}>In <b>${watts(r.in)}</b></span><span class="more" ${tapTo("power.out")}>Out <b>${watts(r.out)}</b></span>`)+`<div class="sank"><div class="col">${n("solar","Solar")}${n("wall","Wall")}</div>${ribbon([[25,r.solar,COLOR.solar],[75,r.wall,COLOR.wall]],i=>i?58:44)}<div class="batt" ${tapTo("power.battery")}>${ring(r.battery,full_(r.battery),`<b>${pct(r.battery)}</b>`)}<span class="small" style="color:inherit;margin-top:.5rem">${left(r)}</span></div>${ribbon([[16,r.ac,COLOR.ac],[50,r.usb,COLOR.usb],[84,r.dc,COLOR.dc]],i=>[41,52,61][i],1)}<div class="col">${n("ac","AC Outlets")}${n("usb","USB Ports")}${n("dc","12V Socket")}</div></div><p class="small">${made?`<b>${made.split(" in ")[0]}</b> from solar and <b>${(used||"").split(" in ")[0]}</b> used in 24 hours. `:""}Tap anything for its chart. Read at ${clock(e.at)}.</p>`},
  climate(){const t=S.thermostat,r=t?.reading,w=S.weather?.reading;if(!r)return head(nameOf("climate"))+(t?.signed?empty("No Reading Right Now",esc(t.problem||"Waiting for the thermostat.")):empty("No Thermostat Is Signed In","You sign in to ecobee once, on the screen of the Pi that runs Command Center. This page then shows it too.",regular("#thermostat")));
   const row=(what,l)=>`<div class="set">${pm(what,-1)}<span style="text-align:center"><span class="small">${l}</span><br><b>${goal(what)}</b></span>${pm(what,1)}</div>`,hold=r.hold=="vacation"?"Vacation"+(r.until?" until "+clock(r.until):""):r.hold?r.until=="never"?"Held until you resume":r.until?"Held until "+clock(r.until):"Held":"On your schedule";
-  return head(nameOf("climate"),`<span class="dim">${esc(t.name)}</span>`)+`<div class="two"><div class="box dial">${single(r)&&r.connected&&r.mode!="off"?"":`<span>${doing(r)}</span>`}${!r.connected?`<p>The thermostat is not connected to ecobee right now.</p>`:r.mode=="off"?`<div class="set"><b>Off</b></div>`:r.mode=="auto"?`<div class="pair">${row("heat","Heat to")}${row("cool","Cool to")}</div>`:arc(r)}<div class="trio"><div style="--k:var(--h-climate)" ${tapTo("heat.inside")}><span class="small">Inside</span><br><b>${deg(r.inside,1)}</b></div><div style="--k:var(--h-network)" ${tapTo("heat.humidity")}><span class="small">Humidity</span><br><b>${pct(r.humidity)}</b></div><div style="--k:var(--h-weather)" ${tapTo("weather.temp")}><span class="small">Outside</span><br><b>${deg(w?.temp)}</b></div></div></div><div class="list"><div class="box"><div class="row">Mode ${seg("heat:mode",r.modes.map(m=>[m,m=="aux"?"Extra":cap(m)]),r.mode,"Mode")}</div>${r.comforts.length?`<div class="row">Comfort ${seg("heat:comfort",r.comforts.slice(0,4).map(c=>[c.ref,c.name]),r.comfort,"Comfort")}</div>`:""}<div class="row">Fan ${seg("heat:fan",[["auto","Auto"],["on","On"]],r.fan,"Fan")}</div><div class="row"><span>${esc(hold)}</span>${r.hold?`<button class="btn" data-a="heat:resume:">Resume Schedule</button>`:""}</div></div>${r.alert?`<div class="box row"><span><b>${esc(r.alert.text)}</b><br><span class="small">Message from your ecobee</span></span><button class="btn" data-a="dismiss:${esc(r.alert.ref)}">Dismiss</button></div>`:""}</div></div>`},
+  return head(nameOf("climate"),`<span class="dim">${esc(t.name)}</span>`)+`<div class="two"><div class="box dial">${single(r)&&r.connected&&r.mode!="off"?"":`<span>${doing(r)}</span>`}${!r.connected?`<p>The thermostat is not connected to ecobee right now.</p>`:r.mode=="off"?`<div class="set"><b>Off</b></div>`:r.mode=="auto"?`<div class="pair">${row("heat","Heat to")}${row("cool","Cool to")}</div>`:arc(r)}<div class="trio"><div style="--k:var(--h-climate)" ${tapTo("heat.inside")}><span class="small">Inside</span><br><b>${deg(r.inside,1)}</b></div><div style="--k:var(--h-network)" ${tapTo("heat.humidity")}><span class="small">Humidity</span><br><b>${pct(r.humidity)}</b></div><div style="--k:var(--h-weather)" ${tapTo("weather.temp")}><span class="small">Outside</span><br><b>${deg(w?.temp)}</b></div></div></div><div class="list"><div class="box ctrls"><div class="row"><span>Mode</span>${seg("heat:mode",r.modes.map(m=>[m,m=="aux"?"Extra":cap(m)]),r.mode,"Mode")}</div>${r.comforts.length?`<div class="row ${r.comforts.length<5&&r.comforts.map(c=>c.name).join("").length>18?"stack":""}"><span>Comfort</span>${seg("heat:comfort",r.comforts.map(c=>[c.ref,c.name]),r.comfort,"Comfort").replace('"seg"',r.comforts.length>4?'"seg more5"':'"seg"')}</div>`:""}<div class="row"><span>Fan</span>${seg("heat:fan",[["auto","Auto"],["on","On"]],r.fan,"Fan")}</div><div class="row hold"><span>${esc(hold)}</span>${r.hold?`<button class="btn" data-a="heat:resume:">Resume Schedule</button>`:""}</div></div>${r.alert?`<div class="box row"><span><b>${esc(r.alert.text)}</b><br><span class="small">Message from your ecobee</span></span><button class="btn" data-a="dismiss:${esc(r.alert.ref)}">Dismiss</button></div>`:""}</div></div>`},
  network(){const i=S.internet||{},own=S.system.network||{},d=S.starlink,r=d?.reading,a=i.up===false&&i.router!="up",b=i.up===false&&i.router=="up",cards=[];
   if(shows("starlink"))cards.push(`<div class="box met" ${tapTo("dish.down")}><span>Starlink</span><b class="${r&&!r.online?"bad":""}">${r?r.online?rate(r.down):"Offline":"--"}</b><span class="small">${r?r.online?"Receiving. Sending "+rate(r.up)+(r.ms?", "+r.ms+" ms":""):esc(cap(r.why||"No connection")):d?.problem?"The dish can't be reached":"Looking for the dish"}</span>${spark("dish.down")}</div>`);
   for(const p of pis()){const n=p.state?.system.network;cards.push(`<button class="box met" style="--k:${piHue(p)}" data-a="${Charts.known("pi."+p.id+".down")?"chart:pi."+p.id+".down":"go:pi/"+p.id}"><span class="dot">${esc(p.name)}</span><b class="${p.state||waiting(p)?"":"bad"}">${!p.state?waiting(p)?"Waiting":"Offline":!n?"--":n.kind=="wifi"?signal(n.signal):n.kind=="cable"?"Cable":"None"}</b><span class="small">${!p.state?esc(p.error||"Not answering"):!n?"Update its Control Panel":(n.signal!=null?"Wi-Fi, "+n.signal+" dBm. ":"")+"Receiving "+rate(n.down)}</span>${spark("pi."+p.id+".down")}</button>`)}
   const c=cards.length,at=clock(i.drop).replace(/^Today/,"today"),drop=i.drop?(i.over?"Last drop: "+(i.minutes==null?"":lasts(i.minutes)+", ")+at:"Down since "+at)+".":"No drops seen"+(i.since?" since "+clock(i.since):"")+".";
-  return head(nameOf("network"))+`<div class="chain"><div class="node"><b>${esc(S.system.host||"This Pi")}</b><span class="small">This Pi</span></div><div class="link ${a?"cut":""}">${own.kind=="wifi"?signal(own.signal)+" Wi-Fi":own.kind=="cable"?"Cable":"No link"}</div><div class="node ${a?"off":""}"><b>Router</b><span class="small">${i.up==null?"Checking":a?"Not answering":"Answering"}</span></div><div class="link ${a||b?"cut":""}" ${tapTo("net.ms")}>${i.ms?i.ms+" ms":"--"}</div><div class="node ${i.up===false?"off":""}"><b>Internet</b><span class="small">${i.up==null?"Checking":i.up?"Up":"Down"}</span></div></div><p class="small">${i.up===false?(WHY[i.router]||"")+" ":""}${drop}</p><div class="g4 grow ${c<4?"c"+c:""}">${cards.join("")}</div>`},
+  return head(nameOf("network"),`<button class="btn" data-a="go:nettest">Speed Test${S.beta?.speed?.list[0]?` <span style="opacity:.75">${rate(S.beta.speed.list[0].down)}</span>`:""}</button>`)+`<div class="chain"><div class="node"><b>${esc(S.system.host||"This Pi")}</b><span class="small">This Pi</span></div><div class="link ${a?"cut":""}">${own.kind=="wifi"?signal(own.signal)+" Wi-Fi":own.kind=="cable"?"Cable":"No link"}</div><div class="node ${a?"off":""}"><b>Router</b><span class="small">${i.up==null?"Checking":a?"Not answering":"Answering"}</span></div><div class="link ${a||b?"cut":""}" ${tapTo("net.ms")}>${i.ms?i.ms+" ms":"--"}</div><div class="node ${i.up===false?"off":""}"><b>Internet</b><span class="small">${i.up==null?"Checking":i.up?"Up":"Down"}</span></div></div><p class="small">${i.up===false?(WHY[i.router]||"")+" ":""}${drop}</p><div class="g4 grow ${c<4?"c"+c:""}">${cards.join("")}</div>`},
  pis(){const all=pis(),a=S.all||{rows:[]},bad=a.rows.filter(r=>r.state=="failed"),say=a.busy?a.rows.filter(r=>r.state=="running").map(r=>r.name+": "+r.text)[0]||"Updating":a.say||(bad.length?bad.map(r=>r.name+": "+r.text).join(". "):a.at?(a.rows.some(r=>r.text=="Updated")?"All updated at ":"All up to date, checked at ")+clock(a.at):"");
   return head(nameOf("pis"),`<span class="say2 ${!a.busy&&(a.say||bad.length)?"bad":"dim"}" role="status">${esc(say)}</span>${a.busy||!S.pis.length?"":sure("update-all","","Update All Pis","Tap Again To Update All","full")}`)+`<div class="g3 ${all.length==1?"one1":all.length==2?"two2":all.length>3?"lots":""}">${all.map(p=>{const s=p.state?.system;return`<div class="box pi" style="--k:${piHue(p)}" data-a="go:pi/${p.id}" role="button" tabindex="0" aria-label="Open ${esc(p.name)}"><div><h2 class="dot">${esc(p.name)}</h2><span class="small ${s||waiting(p)?"":"bad"}">${s?esc(model(s.model)):esc(p.error||"Not answering")}</span></div>${meters(s)}<span class="small ver">${s?versions(p,s)+" ›":"Open ›"}</span></div>`}).join("")}</div>`},
  pi(id){const p=pis().find(p=>p.id==id),s=p?.state?.system;if(!p)return head("Pi")+empty("That Pi Is Not On The List","It may have been removed in the regular version.");if(!s)return head(p.name)+empty(waiting(p)?"One Moment":"No Answer From "+esc(p.name),esc(p.error||"Not answering."),regular("#pis"));
@@ -1096,17 +1205,21 @@ const PAGE={
   const n=a.cameras.length;return head(nameOf("cameras"),a.problem?`<span class="bad">${esc(a.problem)}</span>`:a.live?"":`<span class="dim">Connecting to Arlo</span>`)+(n?`<div class="cams ${n==1?"c1":n==2?"c2":n>3?"many":""}">${a.cameras.map(c=>camera(c,"cameras/"+c.id)).join("")}</div>`:empty("Every Camera Is Hidden","You can show them again in the settings of the regular version.",regular("#settings")))},
  weather(){const w=S.weather,r=w?.place&&w.reading;if(!r)return head("Weather")+(w?.place?empty("No Weather Right Now",esc(w.problem||"Waiting for the first report.")):empty("No Place Is Set","Add a ZIP code in the settings of the regular version.",regular("#settings")));
   const days=r.days.slice(0,5),lo=Math.min(...days.map(d=>d.low)),hi=Math.max(...days.map(d=>d.high)),wide=hi-lo||1;return head("Weather",`<span class="dim">${esc(w.place)}</span>`)+`<div class="two"><div class="box dial"><div class="hero" ${tapTo("weather.temp")}><span><span style="font-size:1.25rem">${esc(cap(r.sky))}</span><br><b style="font-size:5.4rem;line-height:1;letter-spacing:-.06em">${deg(r.temp)}</b></span>${wx(r.sky)}</div>${spark("weather.temp")}<div class="trio"><div style="--k:#ff8a3d" ${tapTo("weather.feels")}><span class="small">Feels like</span><br><b>${deg(r.feels)}</b></div><div style="--k:#1fc7b6" ${tapTo("weather.wind")}><span class="small">Wind</span><br><b>${speed(r.wind)}</b></div><div style="--k:#3d9bff" ${tapTo("weather.humidity")}><span class="small">Humidity</span><br><b>${pct(r.humidity)}</b></div></div><div class="flow dim"><span>Sunrise ${clock(r.sunrise)}</span><span>Sunset ${clock(r.sunset)}</span></div></div><div class="box list">${days.map(d=>{const a=(d.low-lo)/wide,b=(d.high-d.low)/wide;return`<div class="day"><span>${esc(d.day)}${d.rain>=10?`<br><span class="small">${d.rain}% rain</span>`:""}</span>${wx(d.sky,1)}<div class="lohi"><span class="dim">${deg(d.low)}</span><span class="tr"><i style="left:${(a*100).toFixed(1)}%;width:${Math.max(6,b*100).toFixed(1)}%;--w:${(100/Math.max(.06,b)).toFixed(0)}%;--x:${b<1?(a/(1-b)*100).toFixed(0):0}%"></i></span><span>${deg(d.high)}</span></div></div>`}).join("")}</div></div>`},
- speed(){const r=st.speed,row=(n,v,w,c)=>`<div class="row"><span>${n}</span><span><b>${v}</b> <span class="${c}">${w}</span></span></div>`,ms=(n,v)=>row(n,(v/1000).toFixed(2)+" s",...(v<200?["Quick","ok"]:v<500?["Fine","ok"]:v<1000?["Slow","warn"]:["Too slow","bad"]));if(!r)return head("Speed Check")+empty("Checking","It opens each page a few times. This takes up to a minute.");
-  return head("Speed Check",`<button class="btn full" data-a="speed">Check Again</button>`)+`<div class="two"><div class="box list">${r.pages.map(([n,v])=>ms(n,v)).join("")}</div><div class="list" style="justify-content:start"><div class="box">${row("Moving Effects",r.moving+" a second",...(r.moving>=24?["Smooth","ok"]:r.moving>=12?["Uneven","warn"]:["Too slow","bad"]))}<p class="small">How often the picture changes with Moving Effects on, in the ${esc((NAMED.find(x=>x[0]==st.theme)||["","Sky"])[1])} look. Your setting stays as it was.</p></div><div class="box"><p class="small">The times are how long each page takes to open on this screen, ${innerWidth} by ${innerHeight}.</p></div></div></div>`},
+ nettest(){const t=S.beta.speed||{list:[]},own=S.system.network||{},from=esc(S.system.host||"this Pi"),last=t.list[0],when=s=>{const d=new Date(s*1000),two=n=>String(n).padStart(2,"0");return d.toLocaleDateString("en-US",{month:"short",day:"numeric"})+", "+clock(two(d.getHours())+":"+two(d.getMinutes()))};
+  if(!t.agreed)return head("Speed Test")+`<div class="box tell"><p>${from} sends test data to Cloudflare, a large internet company, and gets some back. That shows how fast your connection is.</p><div><div><b>What Cloudflare sees</b><p>Your home's internet address, your provider and a rough location. It says it shortens the address and doesn't share it with its partners. ${from} sends no names, readings or sign-ins.</p></div><div><b>Good to know</b><p>One test takes about 20 seconds and up to 260 MB, which counts if your plan has a limit. It only runs when someone taps the button. Results stay on ${from}.</p></div></div><div class="acts"><button class="btn full" data-a="nettest:1">I Understand, Run Test</button><button class="btn" data-a="back">Not Now</button></div></div>`;
+  const big=(n,v,k,on)=>`<div class="box met fast" style="--h:${k}"><span class="dot" style="--k:${k}">${n}</span><b>${v}</b><span class="small">${on?"Measuring now":"&nbsp;"}</span></div>`,go=t.stage,val=(k,f)=>go?k==go&&t.bps?f(t.bps):k==go?"...":"--":last?f(last[k]):"--";
+  return head("Speed Test",go?`<span class="dim" role="status">${{ms:"Checking the response time",down:"Downloading",up:"Uploading"}[go]}</span>`:`<button class="btn full" data-a="nettest">Run Test</button>`)+(t.error&&!go?`<p class="bad" role="alert">${esc(t.error)}</p>`:"")+`<div class="g3 speeds">${big("Download",val("down",rate),"#2f8fff",go=="down")}${big("Upload",val("up",rate),"#a98bff",go=="up")}${big("Response",go?go=="ms"?"...":"--":last?last.ms+" ms":"--","#1fc7b6",go=="ms")}</div><div class="box">${t.list.length?t.list.slice(0,3).map(r=>`<div class="ran"><span>${when(r.at)}</span><b>${rate(r.down)} down</b><b>${rate(r.up)} up</b><span class="dim">${r.ms} ms</span></div>`).join(""):"<p>No results yet.</p>"}</div><p class="small">Measured from ${from}${own.kind=="wifi"?" over its Wi-Fi, so your internet itself may be faster":own.kind=="cable"?" over its cable":""}. Up to 260 MB a test, with Cloudflare.</p>`},
+ speed(){const r=st.speed,row=(n,v,w,c)=>`<div class="row"><span>${n}</span><span><b>${v}</b> <span class="${c}">${w}</span></span></div>`,ms=(n,v)=>row(n,(v/1000).toFixed(2)+" s",...(v<200?["Quick","ok"]:v<500?["Fine","ok"]:v<1000?["Slow","warn"]:["Too slow","bad"]));if(!r)return head("Screen Check")+empty("Checking","It opens each page a few times. This takes up to a minute.");
+  return head("Screen Check",`<button class="btn full" data-a="speed">Check Again</button>`)+`<div class="two"><div class="box list">${r.pages.map(([n,v])=>ms(n,v)).join("")}</div><div class="list" style="justify-content:start"><div class="box">${row("Moving Effects",r.moving+" a second",...(r.moving>=24?["Smooth","ok"]:r.moving>=12?["Uneven","warn"]:["Too slow","bad"]))}<p class="small">How often the picture changes with Moving Effects on, in the ${esc((NAMED.find(x=>x[0]==st.theme)||["","Sky"])[1])} look. Your setting stays as it was.</p></div><div class="box"><p class="small">The times are how long each page takes to open on this screen, ${innerWidth} by ${innerHeight}.</p></div></div></div>`},
  colors(){return head("Colors")+`<div class="list" style="justify-content:start"><div class="box"><div class="sets" role="group" aria-label="Colors">${[["sky","Sky"],...NAMED].map(([k,n])=>`<button class="${k==st.theme?"on":""}" aria-pressed="${k==st.theme}" data-a="theme:${k}"><i style="background:${swatch(k)}"></i>${n}</button>`).join("")}</div></div><div class="box"><div class="row"><span>Moving Effects<br><span class="small">Best on a Pi 5, an iPad or an iPhone</span></span><button class="sw ${st.move?"on":""}" role="switch" aria-checked="${st.move}" aria-label="Moving effects" data-a="move"></button></div></div></div>`},
  chart(){return'<div class="chartpage"><div id="charts"></div></div>'},
- settings(){const b=S.beta,a=b.app;return head("Settings")+`<div class="list" style="justify-content:start"><div class="box"><div class="row">Large Card ${seg("lead",order().map(k=>[k,nameOf(k)]),order().includes(st.lead)?st.lead:order()[0],"Large card")}</div><div class="row"><span><b>Colors</b><br><span class="small">${esc((NAMED.find(x=>x[0]==st.theme)||["","Sky"])[1])}${st.move?", moving":""}. Kept on this device</span></span><button class="btn full" data-a="go:colors">Change Colors</button></div></div><div class="box"><div class="row"><span><b>Everything else</b><br><span class="small">Names, order, units, sign-ins and history are in the regular version, and count here too.</span></span>${kiosk?regular("","Back To Regular Version"):regular("#settings","Open Settings")}</div></div><div class="box"><div class="row"><span><b>Command Center Beta ${esc(b.version)}</b><br><span class="small ${a?.state=="failed"?"bad":""}">${esc(clock(a?.text||"To remove it, use the pi-library menu."))}</span></span><div class="acts"><button class="btn" data-a="speed">Speed Check</button>${a&&a.state!="running"?sure("update-beta","","Update Beta","Tap Again To Update"):""}</div></div></div></div>`}};
+ settings(){const b=S.beta,a=b.app;return head("Settings")+`<div class="list" style="justify-content:start"><div class="box"><div class="row">Large Card ${seg("lead",order().map(k=>[k,nameOf(k)]),order().includes(st.lead)?st.lead:order()[0],"Large card")}</div><div class="row"><span><b>Colors</b><br><span class="small">${esc((NAMED.find(x=>x[0]==st.theme)||["","Sky"])[1])}${st.move?", moving":""}. Kept on this device</span></span><button class="btn full" data-a="go:colors">Change Colors</button></div></div><div class="box"><div class="row"><span><b>Everything else</b><br><span class="small">Names, order, units, sign-ins and history are in the regular version, and count here too.</span></span>${kiosk?regular("","Back To Regular Version"):regular("#settings","Open Settings")}</div></div><div class="box"><div class="row"><span><b>Command Center Beta ${esc(b.version)}</b><br><span class="small ${a?.state=="failed"?"bad":""}">${esc(clock(a?.text||"To remove it, use the pi-library menu."))}</span></span><div class="acts"><button class="btn" data-a="speed">Screen Check</button>${a&&a.state!="running"?sure("update-beta","","Update Beta","Tap Again To Update"):""}</div></div></div></div>`}};
 function top_(){if(!S)return;const w=S.weather?.reading,small=innerWidth<600,d=S.date||"",short=d.replace(/^(\w{3})\w*, (\w{3})\w*/,"$1, $2");put("top",`<button data-a="go:settings" aria-label="Settings"><span class="host">${esc(S.system.host||"")}</span><span class="time">${clock(S.time)}</span></button><a class="date" style="display:flex;align-items:center;text-decoration:none" href="${old("#calendar")}" ${newTab} aria-label="Calendar, in the regular version">${esc(small?short:d)}</a><button class="wx" data-a="go:weather">${w?wx(w.sky)+deg(w.temp)+" "+esc(small?title(w.sky).split(" ").pop():title(w.sky)):"Weather"}</button><button class="gear" data-a="nav:settings" aria-label="Settings">${ic("settings")}</button>`)}
 // Puts new words on the page only where something changed, and never under a finger.
 const shown={};let held=false,stale=false;
 function put(id,html){if(shown[id]===html)return false;shown[id]=html;$(id).innerHTML=html;return true}
 function draw(){if(held){stale=true;return}stale=false;const w=innerWidth,h=innerHeight,tall=w<700&&h>w||h>w*1.1,short=!tall&&h<430;for(const[k,on]of Object.entries({tall,short,low:tall&&h<720,wide:!tall}))root.classList.toggle(k,on);root.style.fontSize=16*(tall?Math.max(1,Math.min(1.5,w/540)):short?.95:Math.max(1,Math.min(1.7,Math.min(w/800,h/480))))+"px";
- paint();const[k,x]=st.page.split("/"),group=k=="chart"?Charts.home():"",on=S&&!S.away?order():[],main=group||({pi:"pis",colors:"settings",speed:"settings",weather:"",notes:"home"}[k]??k);
+ paint();const[k,x]=st.page.split("/"),group=k=="chart"?Charts.home():"",on=S&&!S.away?order():[],main=group||({pi:"pis",colors:"settings",speed:"settings",nettest:"network",weather:"",notes:"home"}[k]??k);
  put("nav",["home",...on,"settings"].map(n=>`<button class="h-${n} ${n==main?"on":""} ${n=="settings"?"set":""}" data-a="nav:${n}" aria-label="${esc(nameOf(n))}" ${n==main?'aria-current="page"':""}>${ic(n)}<span>${WORDS[n]}</span></button>`).join(""));
  if(!S){put("view",offline?empty("Not Answering","The beta on this Pi can't be reached. It tries again by itself."):"");return}
  if(S.away){put("nav","");put("top",`<span class="time">Command Center Beta</span>`);$("view").className="scrolls";put("view",empty("The Regular Version Is Not Answering",esc(S.away)+" This page comes back by itself.",kiosk?"":regular()));return}
@@ -1131,7 +1244,7 @@ let toasted=0;function toast(t){$("toast").textContent=t;$("toast").hidden=false
 let turn=0;async function call(path,body){const mine=++turn;try{const r=await fetch("/"+path,body?{method:"POST",headers:{"X-Panel":"1"},body:JSON.stringify(body)}:{}),j=await r.json();if(!r.ok)throw Error(j.error||"That did not work.");if(S?.version&&j.version!=S.version&&!body){location.reload();return true}offline=false;if(mine==turn||body)S=j;draw();return true}
  catch(e){if(body)toast(e instanceof TypeError||e instanceof SyntaxError?"The beta is not answering.":e.message);else{offline=true;draw()}return false}}
 const go=p=>{if(p!=st.page)st.trail.push(st.page);open(p)},open=p=>{st.page=p;st.sure="";shown.view="";draw();$("view").scrollTop=0};
-const ACT={go,nav(p){st.trail=[];open(p)},back(){open(st.trail.pop()||"home")},later(w){st.later+="|"+w;draw()},lead(k){keep("lead",st.lead=k);draw()},theme(k){keep("theme",st.theme=k);draw()},move(){st.move=!st.move;keep("move",st.move?"on":"off");shown.view="";draw()},async speed(){if(st.checking)return;st.checking=true;const was=st.move,wait=n=>new Promise(f=>setTimeout(f,n)),frame=()=>new Promise(f=>requestAnimationFrame(()=>requestAnimationFrame(f))),trail=st.page=="speed"?st.trail:[...st.trail,st.page];st.speed=null;
+const ACT={go,nav(p){st.trail=[];open(p)},back(){open(st.trail.pop()||"home")},later(w){st.later+="|"+w;draw()},lead(k){keep("lead",st.lead=k);draw()},theme(k){keep("theme",st.theme=k);draw()},move(){st.move=!st.move;keep("move",st.move?"on":"off");shown.view="";draw()},nettest(a){call("speed-test",a?{agreed:true}:{})},async speed(){if(st.checking)return;st.checking=true;const was=st.move,wait=n=>new Promise(f=>setTimeout(f,n)),frame=()=>new Promise(f=>requestAnimationFrame(()=>requestAnimationFrame(f))),trail=st.page=="speed"?st.trail:[...st.trail,st.page];st.speed=null;
   try{open("speed");await wait(600);st.move=false;const pages=[],key=["power.solar","pi.1.chip","pi.0.chip"].find(Charts.known);for(const k of["home",...order(),...(key?["chart"]:[])]){const all=[];for(let i=0;i<3;i++){const t=performance.now();open(k=="chart"?"chart/"+Charts.groupOf(key)+"/"+key:k);if(k=="chart")for(let n=0;n<600&&!document.querySelector("#charts .plot path");n++)await wait(5);await frame();all.push(performance.now()-t);await wait(200);open("speed");await wait(200)}pages.push([k=="chart"?"A Chart":WORDS[k],all.sort((a,b)=>a-b)[1]])}
    st.move=true;open(shows("power")?"power":"home");await wait(500);let n=0;const from=performance.now();while(performance.now()-from<3000){await new Promise(requestAnimationFrame);n++}st.speed={pages,moving:Math.round(n/((performance.now()-from)/1000))}}
   finally{st.move=was;st.checking=false;st.trail=trail;open("speed")}},chart(k){go("chart/"+Charts.groupOf(k)+"/"+k)},
@@ -1275,7 +1388,9 @@ draw();past_();setInterval(past_,300000);(async()=>{while(true){if(!document.hid
 </script></body></html>
 """
 
-def main(): serve(PAGE, state, {**{name: pass_on(name) for name in PASSED}, "update-beta": start_app_update})
+def main():
+    load(SPEED_SAVE, speeds)
+    serve(PAGE, state, {**{name: pass_on(name) for name in PASSED}, "update-beta": start_app_update, "speed-test": start_speed_test})
 
 if __name__ == "__main__": main()
 PYTHON

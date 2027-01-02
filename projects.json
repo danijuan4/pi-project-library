@@ -60,9 +60,9 @@
  {
   "id": "command-center-beta",
   "name": "Command center beta",
-  "version": "1.3",
+  "version": "1.4",
   "group": "Pins and sensors",
-  "what": "A new look for the Command center, to try next to the regular one. Home shows one large card that you choose, and every page is one tap away: power, climate, network, your Pis and cameras. It reads the regular Command center on the same Pi, so there is nothing to sign in to again, and that version stays as it is. Each section has its own color, there are 14 looks, and a tap on a reading opens its chart. Calendars and most settings are still in the regular version.",
+  "what": "A new look for the Command center, to try next to the regular one. Home shows one large card that you choose, and every page is one tap away: power, climate, network, your Pis and cameras. It reads the regular Command center on the same Pi, so there is nothing to sign in to again, and that version stays as it is. Each section has its own color, there are 14 looks, and a tap on a reading opens its chart. Network has an internet speed test, which uses Cloudflare after you agree. Calendars and most settings are still in the regular version.",
   "need": "The regular Command center on the same Pi",
   "time": "About 5 minutes",
   "after": "Open the address it prints, which ends in 8082, and accept its certificate the first time. Sign in with the same name and password as for the regular version.",
