@@ -928,6 +928,7 @@ opener=/usr/local/bin/pi-command-center
 keys=/usr/local/bin/pi-ecoflow
 ecobee=/usr/local/bin/pi-ecobee
 arlo=/usr/local/bin/pi-arlo
+calendar=/usr/local/bin/pi-calendar
 as_owner() { sudo -u "$owner" -H "$@"; }
 
 if [ "${1:-}" = --uninstall ]; then
@@ -938,7 +939,7 @@ if [ "${1:-}" = --uninstall ]; then
   remove_gps
   remove_wifi
   remove_updater
-  rm -f "$opener" "$keys" "$ecobee" "$arlo" /opt/pi-library/dash.min.js
+  rm -f "$opener" "$keys" "$ecobee" "$arlo" "$calendar" /opt/pi-library/dash.min.js
   as_owner rm -rf "$home/.config/pi-library"
   if [ -e "$autostart" ]; then sed -i '/pi-command-center/d' "$autostart"; fi
   as_owner rm -rf "$home/.config/pi-command-center"
@@ -949,7 +950,7 @@ fi
 
 say "Installing the command center"
 need_pi_os
-add_packages python3 curl openssl avahi-daemon
+add_packages python3 python3-dateutil tzdata curl openssl avahi-daemon
 password=$(sed -n 's/^PASSWORD=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
 password="${password:-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')}"
 token=$(sed -n 's/^SCREEN_TOKEN=//p' "/etc/pi-library/$id.env" 2>/dev/null || true)
@@ -1034,7 +1035,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.39"  # goes up with every release of this project
+VERSION = "1.40"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -1519,7 +1520,7 @@ def move_pi(q):
         save(SAVE, config)
 
 # What the Settings page can choose. The first choice is what you get until you change it.
-SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "thermostat": (False, True), "cameras": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30), "standby": (0, 1, 5, 15),
+SETTINGS = {"power": (True, False), "network": (True, False), "starlink": (False, True), "thermostat": (False, True), "cameras": (False, True), "unit": (None, "F", "C"), "clock": (24, 12), "idle": (0, 5, 15, 30), "standby": (0, 1, 5, 15), "scene": ("plain", "still", "moving"),
             "theme": ("red", "midnight", "daylight", "blue", "green", "purple", "orange", "gray", "matrix", "space", "aurora", "ocean", "campfire"), "motion": (True, False), "glass": (False, True), "detail": (False, True), "gps": (False, True), "live": ("full", "all"), "layout": ("tabs", "widgets"), "trends": (True, False), "minutes": (False, True), "record": (True, False)}
 
 def setting(name): return config["settings"].get(name, SETTINGS[name][0])
@@ -3277,6 +3278,357 @@ class Charts(Handler):
         self.json(*answer)
 Handler = Charts  # serve() uses this one
 
+# Your own calendars, only to look at. Google: the private address of one calendar. iCloud: an
+# app-specific password. Both are readable only by this service, and never sent to the page.
+import datetime
+from xml.etree import ElementTree
+
+CALENDARS_SAVE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "calendars.json")
+CAL_EVERY, CAL_SOON, CAL_REFUSED = 1800, 300, 6 * 3600  # seconds: normally, after no answer, after a refusal
+CAL_APPLE = "https://caldav.icloud.com/"
+CAL_GOOGLE = r"https://calendar\.google\.com/calendar/ical/[^/\s?#\"<>\\]{1,300}/(?:private-[A-Za-z0-9_-]{8,120}|public)/basic\.ics"
+CAL_BACK, CAL_AHEAD, CAL_MOST = 62, 400, 30_000_000  # days, days, bytes
+CAL_WORDS = {
+    "away": "{} can't be reached. Check the internet connection", "odd": "{} gave an answer this version doesn't understand", "big": "This calendar is too large for Command Center",
+    "google": "Google no longer accepts this address. If you reset it, tap Remove and add the new one", "icloud": "iCloud no longer accepts the app-specific password. Tap Remove and add a new one",
+    "google-new": "Google did not accept that address. Copy the secret address in iCal format again", "icloud-new": "iCloud did not accept that email and app-specific password", "none": "This iCloud account has no calendars"}
+CAL_NAMES = {"google": "Google", "icloud": "iCloud"}
+CAL_READER = r'''# Reads calendars in the iCalendar format and lists what happens between two days. It runs as a
+# program of its own, with limits, because anyone who can invite you decides part of what is in them.
+import datetime as dt, json, re, resource, sys, zoneinfo
+from dateutil.rrule import rrulestr
+resource.setrlimit(resource.RLIMIT_AS, (600 << 20, 600 << 20)); resource.setrlimit(resource.RLIMIT_CPU, (80, 80))
+MOST = 3000
+first, last = (dt.datetime.fromisoformat(x) for x in sys.argv[1:3])
+WINDOWS = {"Eastern": "America/New_York", "Central": "America/Chicago", "Mountain": "America/Denver", "Pacific": "America/Los_Angeles", "Alaskan": "America/Anchorage", "Hawaiian": "Pacific/Honolulu", "US Mountain": "America/Phoenix"}
+DAY = dt.timedelta(1)
+
+def lines():
+    whole = None
+    for raw in sys.stdin.buffer:
+        line = raw.rstrip(b"\r\n")
+        if line[:1] in (b" ", b"\t"):
+            if whole is not None and len(whole) < 100000: whole += line[1:]
+            continue
+        if whole: yield whole.decode("utf-8", "replace")
+        whole = line
+    if whole: yield whole.decode("utf-8", "replace")
+
+def split(line):
+    found = re.match(r'([A-Za-z0-9-]+)((?:;[^=;:]+=(?:"[^"]*"|[^";:]*)(?:,(?:"[^"]*"|[^";:,]*))*)*):(.*)', line, re.S)
+    if not found: return "", {}, ""
+    return found[1].upper(), {k.upper(): v.strip('"') for k, v in re.findall(r';([^=;:]+)=("[^"]*"|[^;]*)', found[2])}, found[3]
+
+words = lambda t, most: re.sub(r"\s+", " ", re.sub(r"\\(.)", lambda m: " " if m[1] in "nN" else m[1], t)).strip()[:most]
+
+def zone(name):
+    if not name: return None
+    try: return zoneinfo.ZoneInfo(name)
+    except (ValueError, OSError, zoneinfo.ZoneInfoNotFoundError): pass
+    try: return zoneinfo.ZoneInfo(WINDOWS.get(name.replace(" Standard Time", ""), "/".join(name.split("/")[-2:])))
+    except (ValueError, OSError, zoneinfo.ZoneInfoNotFoundError): return None  # then it is taken as this Pi's own time
+
+def when(params, value):
+    """(the time as written, its zone, whether it is a whole day)"""
+    value = value.strip()
+    if params.get("VALUE") == "DATE" or len(value) == 8: return dt.datetime.strptime(value[:8], "%Y%m%d"), None, True
+    return dt.datetime.strptime(value[:15], "%Y%m%dT%H%M%S"), dt.timezone.utc if value.endswith("Z") else zone(params.get("TZID")), False
+
+def here(at, tz):
+    return at if tz is None else at.replace(tzinfo=tz).astimezone().replace(tzinfo=None)
+
+def length(value):
+    found = re.fullmatch(r"\+?P(?:(\d{1,4})W)?(?:(\d{1,5})D)?(?:T(?:(\d{1,5})H)?(?:(\d{1,6})M)?(?:(\d{1,7})S)?)?", value.strip())
+    return dt.timedelta(0) if not found else dt.timedelta(weeks=int(found[1] or 0), days=int(found[2] or 0), hours=int(found[3] or 0), minutes=int(found[4] or 0), seconds=int(found[5] or 0))
+
+def repeats(rule, start, tz, back):
+    """Every start of a repeating event that matters here, as written in its own zone."""
+    parts = dict(p.upper().split("=", 1) for p in rule.strip().split(";") if "=" in p)
+    often, step = parts.get("FREQ"), max(1, int(parts.get("INTERVAL", 1)))
+    if often not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY") or any(k in parts for k in ("BYHOUR", "BYMINUTE", "BYSECOND")): return [start]
+    low, high = first - back - 2 * DAY, last + 2 * DAY
+    end = high
+    if "UNTIL" in parts:
+        until, zulu, day = when({}, parts.pop("UNTIL"))
+        if day: until += DAY - dt.timedelta(seconds=1)
+        elif zulu and tz: until = until.replace(tzinfo=zulu).astimezone(tz).replace(tzinfo=None)
+        elif zulu: until = here(until, zulu)
+        end = min(high, until)
+    begin = start
+    if "COUNT" not in parts:
+        parts["UNTIL"] = end.strftime("%Y%m%dT%H%M%S")
+        hop = {"DAILY": step, "WEEKLY": 7 * step}.get(often)
+        if hop and low > start: begin = start + ((low - start).days // hop) * hop * DAY  # an old one need not be counted from its first day
+    if end < begin: return []
+    found = rrulestr(";".join(f"{k}={v}" for k, v in parts.items()), dtstart=begin)
+    out = [start] if start >= low else []
+    for at in found:
+        if at > end: break
+        if at >= low and at != start: out.append(at)
+        if len(out) > MOST: break
+    return out
+
+name, events, now, depth = "", [], None, 0
+for line in lines():
+    key, params, value = split(line)
+    if key == "BEGIN":
+        if now is not None: depth += 1
+        elif value.strip().upper() == "VEVENT": now, depth = {"off": [], "more": []}, 0
+    elif key == "END":
+        if now is None: continue
+        if depth: depth -= 1
+        else: events.append(now); now = None
+    elif now is None:
+        if key == "X-WR-CALNAME" and not name: name = words(value, 60)
+    elif not depth:
+        try:
+            if key == "SUMMARY": now["title"] = words(value, 120)
+            elif key == "LOCATION": now["place"] = words(value, 80)
+            elif key in ("UID", "RRULE", "STATUS"): now[key] = value.strip()
+            elif key == "DURATION": now["long"] = length(value)
+            elif key in ("DTSTART", "DTEND", "RECURRENCE-ID"): now[key] = when(params, value)
+            elif key == "EXDATE": now["off"] += [here(*when(params, v)[:2]) for v in value.split(",")]
+            elif key == "RDATE": now["more"] += [when(params, v.split("/")[0]) for v in value.split(",")]
+        except ValueError: pass
+
+moved = {}
+for e in events:
+    if "RECURRENCE-ID" in e: moved.setdefault(e.get("UID"), set()).add(here(*e["RECURRENCE-ID"][:2]))
+out = []
+for e in events:
+    if "DTSTART" not in e or e.get("STATUS", "").upper() == "CANCELLED": continue
+    try:
+        start, tz, day = e["DTSTART"]
+        if "DTEND" in e:
+            end, end_tz, _ = e["DTEND"]
+            took = end.replace(tzinfo=end_tz) - start.replace(tzinfo=tz) if tz and end_tz else end - start
+        else: took = e.get("long", DAY if day else dt.timedelta(0))
+        took = max(took, dt.timedelta(0))
+        single = "RECURRENCE-ID" in e
+        starts = [here(at, tz) for at in (repeats(e["RRULE"], start, tz, took) if "RRULE" in e and not single else [start])]
+        if not single:
+            gone = moved.get(e.get("UID"), set()) | set(e["off"])
+            starts = {at for at in starts + [here(*r[:2]) for r in e["more"]] if at not in gone}
+        for at in starts:
+            to = at + took
+            if day: to = max(at, to - DAY)  # the last day is not part of it
+            elif to > at and to.time() == dt.time(0): to -= dt.timedelta(minutes=1)
+            if to < first or at >= last: continue
+            out.append({"title": e.get("title") or "No title", "from": at.isoformat(timespec="minutes"), "to": to.isoformat(timespec="minutes"), "all": day, "place": e.get("place", "")})
+    except (ValueError, OverflowError, TypeError, KeyError): pass  # one odd event does not hide the others
+out.sort(key=lambda e: (e["from"], not e["all"], e["title"]))
+json.dump({"name": name, "events": out[:MOST]}, sys.stdout)'''
+calendars = {}  # {"google": [{"id", "name", "address"}], "icloud": {"email", "password", "list": [{"id", "name", "address"}]}, "hidden": [ids]}
+cal_turn = threading.RLock()  # one conversation at a time
+cal_wake = threading.Event()
+cal_seen = {"events": {}, "read": {}, "problem": {}, "next": {}, "busy": None, "note": None, "count": 0}
+cal_start = secrets.token_hex(3)
+
+class CalError(Exception):
+    def __init__(self, kind): super().__init__(kind); self.kind = kind
+
+cal_plain = urllib.request.build_opener(NoFollow)
+
+def cal_ask(address, method="GET", body=None, headers={}):
+    try:
+        with cal_plain.open(urllib.request.Request(address, body, {"User-Agent": "CommandCenter", **headers}, method=method), timeout=60) as r:
+            answer = r.read(CAL_MOST + 1)
+    except urllib.error.HTTPError as e:
+        with e: raise CalError("refused" if e.code in (401, 403, 404, 410) else "away" if e.code == 429 or e.code >= 500 else "odd")
+    except (OSError, http.client.HTTPException, ValueError): raise CalError("away")
+    if len(answer) > CAL_MOST: raise CalError("big")
+    return answer
+
+def cal_apple(address):
+    """Only Apple's own servers ever get the password."""
+    part = urllib.parse.urlsplit(address)
+    return part.scheme == "https" and part.port in (None, 443) and (part.hostname or "").endswith(".icloud.com")
+
+def cal_dav(account, method, address, body, depth):
+    if not cal_apple(address): raise CalError("odd")
+    word = base64.b64encode(f"{account['email']}:{account['password']}".encode()).decode()
+    answer = cal_ask(address, method, ('<?xml version="1.0" encoding="utf-8"?>' + body).encode(), {"Authorization": "Basic " + word, "Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"})
+    try: return ElementTree.fromstring(answer)
+    except ElementTree.ParseError: raise CalError("odd")
+
+DAV, CALDAV = "{DAV:}", "{urn:ietf:params:xml:ns:caldav}"
+CAL_NS = 'xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
+
+def cal_find(account):
+    """The calendars in an iCloud account."""
+    def step(address, prop, tag):
+        found = cal_dav(account, "PROPFIND", address, f"<propfind {CAL_NS}><prop>{prop}</prop></propfind>", 0).find(f".//{tag}/{DAV}href")
+        if found is None or not found.text: raise CalError("odd")
+        return urllib.parse.urljoin(address, found.text.strip())
+    home = step(step(CAL_APPLE, "<current-user-principal/>", DAV + "current-user-principal"), "<c:calendar-home-set/>", CALDAV + "calendar-home-set")
+    out = []
+    for row in cal_dav(account, "PROPFIND", home, f"<propfind {CAL_NS}><prop><displayname/><resourcetype/><c:supported-calendar-component-set/></prop></propfind>", 1).iter(DAV + "response"):
+        kinds = [c.get("name") for c in row.iter(CALDAV + "comp")]
+        if row.find(f".//{DAV}resourcetype/{CALDAV}calendar") is None or kinds and "VEVENT" not in kinds: continue
+        address = urllib.parse.urljoin(home, (row.findtext(DAV + "href") or "").strip())
+        out.append({"id": "i" + hashlib.sha256(address.encode()).hexdigest()[:12], "name": (row.findtext(f".//{DAV}displayname") or "").strip()[:60] or "Calendar", "address": address})
+    if not out: raise CalError("none")
+    return out[:30]
+
+def cal_days():
+    today = datetime.date.today()
+    return today - datetime.timedelta(CAL_BACK), today + datetime.timedelta(CAL_AHEAD)
+
+def cal_read(cal, data):
+    """Turns a calendar into a list of events, in a small program of its own. Nothing to do if nothing changed."""
+    first, last = (d.isoformat() for d in cal_days())
+    mark = hashlib.sha256(data + first.encode()).digest()
+    if cal_seen["read"].get(cal["id"]) == mark: return None
+    try:
+        done = subprocess.run(["nice", "-n", "10", sys.executable, "-I", "-c", CAL_READER, first, last], input=data, capture_output=True, timeout=120)
+        found = json.loads(done.stdout) if not done.returncode else None
+    except (OSError, ValueError, subprocess.SubprocessError): found = None
+    if found is None: raise CalError("odd")
+    with lock:
+        cal_seen["read"][cal["id"]], cal_seen["events"][cal["id"]] = mark, found["events"]; cal_seen["count"] += 1
+    return found["name"]
+
+def cal_google(cal): return cal_read(cal, cal_ask(cal["address"]))
+
+def cal_icloud(account, cal):
+    first, last = (d.strftime("%Y%m%dT000000Z") for d in cal_days())
+    rows = cal_dav(account, "REPORT", cal["address"], f'<c:calendar-query {CAL_NS}><prop><c:calendar-data/></prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{first}" end="{last}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>', 1)
+    cal_read(cal, "\n".join(sorted(x.text or "" for x in rows.iter(CALDAV + "calendar-data"))).encode())
+
+def cal_say(kind, who): return CAL_WORDS[who if kind == "refused" else kind].format(CAL_NAMES[who])
+
+def look_at_calendars(who):
+    """Reads every shown calendar of one service, and says when to look again."""
+    with cal_turn:
+        with lock: hidden, account, places = set(calendars.get("hidden", [])), calendars.get("icloud"), list(calendars.get("google", []))
+        problem = None
+        try:
+            if who == "google":
+                for cal in places:
+                    if cal["id"] in hidden: continue
+                    try: cal_google(cal)
+                    except CalError as error: problem = problem or error.kind
+            else:
+                found = cal_find(account)
+                with lock:
+                    if found != account["list"] and calendars.get("icloud") is account:
+                        account["list"] = found; cal_seen["count"] += 1; save(CALENDARS_SAVE, calendars)
+                for cal in found:
+                    if cal["id"] in hidden: continue
+                    try: cal_icloud(account, cal)
+                    except CalError as error: problem = problem or error.kind
+        except CalError as error: problem = error.kind
+        except Exception: problem = "odd"  # nothing about a calendar goes to the log
+        cal_tidy()
+        with lock:
+            if not calendars.get(who): return  # removed in the meantime
+            cal_seen["problem"][who] = problem and cal_say(problem, who)
+            if set(calendars.get("hidden", [])) != hidden: cal_wake.set(); return  # you showed one meanwhile, so read it now
+            cal_seen["next"][who] = time.monotonic() + {None: CAL_EVERY, "refused": CAL_REFUSED}.get(problem, CAL_SOON)
+
+def cal_list(): return [("google", c) for c in calendars.get("google", [])] + [("icloud", c) for c in calendars.get("icloud", {}).get("list", [])]
+
+def cal_tidy():
+    """Forgets the events of calendars that are hidden or gone."""
+    with lock:
+        keep = {c["id"] for _, c in cal_list()} - set(calendars.get("hidden", []))
+        for part in ("events", "read"):
+            for old in [i for i in cal_seen[part] if i not in keep]: del cal_seen[part][old]
+
+def watch_calendars():
+    while True:
+        cal_wake.clear()
+        for who in CAL_NAMES:
+            if calendars.get(who) and time.monotonic() >= cal_seen["next"].get(who, 0):
+                try: look_at_calendars(who)
+                except Exception: cal_seen["next"][who] = time.monotonic() + CAL_SOON
+        cal_wake.wait(60 if calendars.get("google") or calendars.get("icloud") else 3600)
+
+def calendar_job(who, job):
+    with lock:
+        if cal_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
+        cal_seen.update(busy="Adding " + CAL_NAMES[who], note=None)
+    def run():
+        note = None
+        try:
+            with cal_turn: job()
+        except CalError as error: note = cal_say(error.kind, who) if error.kind != "refused" else CAL_WORDS[who + "-new"]
+        except Exception: note = cal_say("odd", who)
+        with lock: cal_seen.update(busy=None, note=note)
+        cal_wake.set()
+    threading.Thread(target=run, daemon=True).start()
+
+def cal_agreed(q):
+    if q.get("understood") is not True: raise Bad("Read what this means for your privacy first.")
+
+def add_google(q):
+    cal_agreed(q)
+    address = q.get("address")
+    if type(address) is not str or not re.fullmatch(CAL_GOOGLE, address.strip()): raise Bad("That is not a secret address in iCal format from Google Calendar.")
+    address = address.strip()
+    if any(c["address"] == address for c in calendars.get("google", [])): raise Bad("That calendar is already here.")
+    if len(calendars.get("google", [])) >= 10: raise Bad("Ten Google calendars is the most.")
+    def job():
+        cal = {"id": "g" + secrets.token_hex(6), "name": "Google calendar", "address": address}
+        cal["name"] = cal_google(cal) or cal["name"]
+        with lock:
+            calendars.setdefault("google", []).append(cal); cal_seen["count"] += 1; save(CALENDARS_SAVE, calendars)
+            if not cal_seen["problem"].get("google"): cal_seen["next"]["google"] = time.monotonic() + CAL_EVERY
+    calendar_job("google", job)
+
+def add_icloud(q):
+    cal_agreed(q)
+    email, password = q.get("email"), q.get("password")
+    if type(email) is not str or not re.fullmatch(r"[^\s@:]+@[^\s@:]+", email) or len(email) > 200: raise Bad("That is not an email address.")
+    password = re.sub(r"[\s-]", "", password).lower() if type(password) is str else ""
+    if not re.fullmatch(r"[a-z]{16}", password): raise Bad("An app-specific password has 16 letters. Never use your main Apple password here.")
+    if calendars.get("icloud"): raise Bad("An iCloud account is already here.")
+    def job():
+        account = {"email": email, "password": password}
+        account["list"] = cal_find(account)
+        with lock:
+            calendars["icloud"] = account; cal_seen["count"] += 1; cal_seen["next"].pop("icloud", None); save(CALENDARS_SAVE, calendars)
+        look_at_calendars("icloud")
+    calendar_job("icloud", job)
+
+def remove_calendars(q):
+    who = q.get("service")
+    if who not in CAL_NAMES: raise Bad("That is not one of the choices.")
+    if cal_seen["busy"]: raise Bad("Still busy. Try again in a moment.")
+    with lock:
+        calendars.pop(who, None); ids = {c["id"] for _, c in cal_list()}
+        calendars["hidden"] = [i for i in calendars.get("hidden", []) if i in ids]
+        cal_seen["problem"].pop(who, None); cal_seen["next"].pop(who, None); cal_seen["note"] = None; cal_seen["count"] += 1
+        if calendars.get("google") or calendars.get("icloud"): save(CALENDARS_SAVE, calendars)
+        else:
+            try: os.unlink(CALENDARS_SAVE)
+            except FileNotFoundError: pass
+    cal_tidy()
+
+def show_calendar(q):
+    who = next((who for who, c in cal_list() if c["id"] == q.get("id")), None)
+    if not who or type(q.get("on")) is not bool: raise Bad("That calendar is no longer here.")
+    with lock:
+        calendars["hidden"] = [i for i in calendars.get("hidden", []) if i != q["id"]] + ([] if q["on"] else [q["id"]])
+        save(CALENDARS_SAVE, calendars); cal_seen["count"] += 1
+        if q["on"]: cal_seen["next"].pop(who, None)
+    cal_tidy()
+    if q["on"]: cal_wake.set()
+
+def calendars_state():
+    hidden, rows, (first, last) = calendars.get("hidden", []), cal_list(), cal_days()
+    return {"services": {who: {"on": bool(calendars.get(who)), "problem": cal_seen["problem"].get(who)} for who in CAL_NAMES}, "busy": cal_seen["busy"], "note": cal_seen["note"],
+            "list": [{"id": c["id"], "name": c["name"], "service": who, "on": c["id"] not in hidden} for who, c in rows], "key": f"{cal_start}.{cal_seen['count']}" if rows else "", "first": first.isoformat(), "last": last.isoformat()}
+
+class Calendars(Handler):
+    """The page's usual server, with your events behind the same sign-in."""
+    def do_GET(self):
+        if self.path != "/events": return super().do_GET()
+        if not self.allowed(): return
+        with lock: events = [{**e, "cal": i} for i, some in cal_seen["events"].items() for e in some]
+        self.json(200, {"events": sorted(events, key=lambda e: (e["from"], not e["all"], e["title"]))})
+Handler = Calendars  # serve() uses this one
+
 # What this Pi shows when it starts. LightDM signs in by itself and opens the session named in its settings.
 LIGHTDM, BOOT_SOCKET, OWNER = "/etc/lightdm/lightdm.conf", RUN + "/pi-library-boot.sock", "/etc/pi-library/command-center.owner"
 
@@ -3489,7 +3841,7 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "boot": boot_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "boot": boot_state(), "calendars": calendars_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
@@ -3532,9 +3884,20 @@ main{padding:4px 14px 30px}.pi,#everyone{display:flex;flex-wrap:wrap;align-items
 #board{background:var(--bg);place-items:end center}#board>div{width:100%;height:100%;padding:min(12px,1.6vh) 8px;display:flex;flex-direction:column;gap:min(8px,1.4vh)}#board-title{margin:0 4px;font-size:min(17px,4.6vh);line-height:1.2}#board-top{display:flex;gap:8px}#board-top .btn{min-height:clamp(38px,11vh,52px);padding:4px 12px}#board-text{flex:1;background:var(--tile);border-radius:10px;padding:0 12px;display:flex;align-items:center;justify-content:flex-end;overflow:hidden;white-space:pre;font-size:22px;font-weight:700}#board-text::after{content:"";width:2px;height:1.2em;background:var(--ink);margin-left:2px;flex:none}
 #board-keys{flex:1;display:grid;grid-auto-rows:minmax(0,1fr);gap:min(6px,1.2vh);max-height:420px}#board-keys>div{display:flex;gap:min(6px,.8vw);justify-content:center}#board-keys .btn{flex:1 1 0;max-width:10%;min-height:0;padding:0;font-size:22px}#board-keys .wide{max-width:none;flex-grow:1.6;font-size:17px}#board-keys .space{max-width:none;flex-grow:5}
 #asleep{position:fixed;inset:0;z-index:10}
+.plain{all:unset;cursor:pointer;position:relative}.plain:disabled{cursor:default}.plain::before{content:"";position:absolute;left:-8px;right:-8px;top:50%;height:44px;margin-top:-22px}.plain:focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:6px}.plain:active:not(:disabled){opacity:.6}
+#calendar{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px;margin-top:14px}#calendar .tile{min-height:0;justify-content:flex-start}.cal-top{display:flex;align-items:center;gap:8px}.cal-top h2{flex:1;font-size:clamp(18px,2.6vw,26px);white-space:nowrap}.cal-top .btn{min-width:46px;padding:4px 14px}.cal-names,.cal-days{display:grid;grid-template-columns:repeat(7,1fr);text-align:center}.cal-names{font-size:14px;font-weight:600;color:var(--soft)}.cal-days{flex:1;grid-auto-rows:minmax(44px,1fr)}
+.cal-days>span{display:grid;place-items:center;position:relative}.cal-days b{display:grid;place-items:center;width:min(38px,100%);aspect-ratio:1;border-radius:50%;font-weight:500;font-variant-numeric:tabular-nums}.cal-days .feast b{background:var(--fill);color:var(--link,var(--ink));font-weight:700;box-shadow:inset 0 0 0 1.5px var(--link,var(--ink))}.cal-days .today b{background:var(--act);color:var(--on);font-weight:700}
+.feasts{gap:10px!important;font-size:17px}.feasts>div{display:flex;gap:12px;align-items:baseline}.feasts .when{flex:none;width:3.6em;color:var(--link,var(--ink));font-weight:700}.feasts .stat{display:block;font-size:14px}.feasts .is-now{font-weight:700}.feasts p{margin:auto 0 0;font-size:15px}
+.fit #calendar{margin-top:8px;grid-template-rows:minmax(0,1fr)}.fit #calendar .tile{padding:10px 12px;gap:6px}.fit .cal-top .btn{min-height:var(--tap);min-width:var(--tap)}.fit .cal-days{grid-auto-rows:minmax(0,1fr)}.fit .cal-days b{width:auto;height:min(100%,44px)}.fit .feasts{font-size:clamp(14px,2vw,20px)}
+.feasts{height:0;min-height:100%!important}.feasts .list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;align-items:stretch;gap:inherit}.feasts .list>div{display:flex;gap:12px;align-items:baseline}@media(orientation:portrait){.feasts{height:auto;min-height:0!important}.fit .feasts{max-height:42vh}}.feasts .btn{flex:none;font-size:16px}.feasts p.stat{margin-top:0}.feasts .hue,.own .hue{flex:none;display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--c);margin-right:7px}.cal-days .plain{display:grid;place-items:center;position:relative;min-width:0;min-height:0}.cal-days .plain::before{inset:0;height:auto;margin:0}.cal-days .picked b{outline:2px solid var(--ink);outline-offset:2px}.cal-days i{position:absolute;bottom:1px;display:flex;gap:3px}.cal-days i u{width:6px;height:6px;border-radius:50%;background:var(--c)}
+#calendar .own{grid-column:1/-1;overflow-y:auto;gap:10px;font-size:17px;line-height:1.4}.own h2{font-size:clamp(18px,2.6vw,26px)}.own h3{margin:6px 0 0;font-size:17px}.own ul{margin:0;padding-left:22px;display:grid;gap:5px}.own p{margin:0;max-width:760px}.own .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.own .row>:first-child{flex:1}.own .acts{margin:6px 0 0}
+@media(max-height:400px){.fit .feasts .btn{font-size:14px;padding:4px 6px}.fit .feasts{gap:5px!important}.fit .feasts .stat:not(p){display:none}.fit .cal-days b{font-size:14px}.fit .cal-names{font-size:12px}}@media(orientation:portrait){#calendar,.fit #calendar{grid-template-columns:1fr;grid-template-rows:auto}.fit #calendar{grid-template-rows:minmax(0,1fr) auto}}
 /* The clock while nobody uses the screen. It is always dark, whatever the theme, and nothing on it moves. */
 #rest{position:fixed;inset:0;z-index:9;background:#000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:min(2.6vh,3.4vw);padding:3vh 4vw;text-align:center;overflow:hidden;cursor:none;--soft:#b4b4bd;--warm:#ffd166;--bad:#ff7b7b}#rest[hidden]{display:none}
-[data-theme]:not([data-theme=midnight],[data-theme=daylight]) #rest{--face:var(--link)}
+[data-theme]:not([data-theme=midnight],[data-theme=daylight]) #rest:not(.scenic){--face:var(--link)}
+#rest canvas{position:absolute;inset:0;width:100%;height:100%}#rest canvas[hidden],#rest-day:empty,#rest-bad:empty{display:none}#rest>div{position:relative}#rest-day{font-size:clamp(16px,min(5vh,4.4vw),40px);font-weight:600;color:var(--warm);margin-top:-.4em}
+/* Over a scene the words are white, with a soft dark edge, so they can be read on anything. */
+#rest.scenic{--face:#fff;--soft:#eef0f8;--warm:#ffdc85;--bad:#ffb0b0;text-shadow:0 0 2px #000c,0 2px 10px #000b}#rest.scenic #rest-time{text-shadow:0 3px 22px #0008}#rest.scenic #rest-sky .sky-ic{filter:drop-shadow(0 1px 4px #000a)}#rest.scenic #rest-bad{background:#0009;border-radius:14px;padding:.35em .9em}
 #rest-date{font-size:clamp(17px,min(5.4vh,5vw),44px);font-weight:600;color:var(--soft)}#rest-time{font-size:min(31vw,52vh);font-weight:700;line-height:.86;letter-spacing:-.045em;font-variant-numeric:tabular-nums;color:var(--face,#fff);white-space:nowrap}#rest.busy #rest-time{font-size:min(31vw,40vh)}
 #rest-sky{display:flex;align-items:center;justify-content:center;gap:.5em;font-size:clamp(17px,min(6vh,4.6vw),46px);font-weight:600;max-width:100%}#rest-sky .sky-ic{position:static;flex:none;width:1.7em;height:1.7em}#rest-sky .sky-ic svg{width:100%;height:100%}#rest-sky .stat{font-size:.72em;font-weight:500}
 #rest-bad{display:grid;gap:min(1.4vh,8px);font-size:clamp(16px,min(5vh,4.2vw),36px);font-weight:600;max-width:100%;color:var(--warm)}#rest-bad .n3{color:var(--bad)}#rest-bad span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#rest-bad .stat{font-size:.8em;font-weight:500}
@@ -3627,18 +3990,19 @@ table.days-by{width:100%;border-collapse:collapse;font-size:16px;font-variant-nu
 // The last theme goes on before anything shows, because Safari picks the color of its own bar from the top of the page as it opens.
 const wear=(t,glass)=>{document.documentElement.dataset.theme=t;document.documentElement.classList.toggle("glass",!!glass);document.querySelector("meta[name=theme-color]").content=(e=>(e.getPropertyValue("--bar")||e.getPropertyValue("--bg")).trim())(getComputedStyle(document.documentElement))};
 let opened="red",glassy=false;try{opened=localStorage.theme||"red";glassy=localStorage.glass=="on"}catch{}wear(opened,glassy);
-</script></head><body><div id="paper"></div><canvas id="sky" hidden></canvas><canvas id="front" hidden></canvas><header><div><div id="host"></div><div id="time"></div></div><div id="date"></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">‹ Home</button><button class="btn" id="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.2 10.2L22.1 10.5L22.1 13.5L19.2 13.8L18.3 15.8L20.2 18.1L18.1 20.2L15.8 18.3L13.8 19.2L13.5 22.1L10.5 22.1L10.2 19.2L8.2 18.3L5.9 20.2L3.8 18.1L5.7 15.8L4.8 13.8L1.9 13.5L1.9 10.5L4.8 10.2L5.7 8.2L3.8 5.9L5.9 3.8L8.2 5.7L10.2 4.8L10.5 1.9L13.5 1.9L13.8 4.8L15.8 5.7L18.1 3.8L20.2 5.9L18.3 8.2z"/><circle cx="12" cy="12" r="3"/></svg><span>Settings</span></button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button><button role="tab" id="tab-cameras" aria-controls="view-cameras" hidden>Cameras</button></div></header><main><p id="msg" role="status"></p>
+</script></head><body><div id="paper"></div><canvas id="sky" hidden></canvas><canvas id="front" hidden></canvas><header><div><div id="host"></div><div id="time"><button class="plain" id="now" aria-label="Clock settings"></button></div></div><div id="date"><button class="plain" id="day"></button></div><button class="btn" id="weather" hidden></button><button class="btn" id="home">‹ Home</button><button class="btn" id="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.2 10.2L22.1 10.5L22.1 13.5L19.2 13.8L18.3 15.8L20.2 18.1L18.1 20.2L15.8 18.3L13.8 19.2L13.5 22.1L10.5 22.1L10.2 19.2L8.2 18.3L5.9 20.2L3.8 18.1L5.7 15.8L4.8 13.8L1.9 13.5L1.9 10.5L4.8 10.2L5.7 8.2L3.8 5.9L5.9 3.8L8.2 5.7L10.2 4.8L10.5 1.9L13.5 1.9L13.8 4.8L15.8 5.7L18.1 3.8L20.2 5.9L18.3 8.2z"/><circle cx="12" cy="12" r="3"/></svg><span>Settings</span></button><div id="tabs" role="tablist"><button role="tab" id="tab-pis" aria-controls="view-pis">Pi Monitoring</button><button role="tab" id="tab-power" aria-controls="view-power">EcoFlow Power Monitoring</button><button role="tab" id="tab-network" aria-controls="view-network">Network Monitoring</button><button role="tab" id="tab-starlink" aria-controls="view-starlink" hidden>Starlink Monitoring</button><button role="tab" id="tab-thermostat" aria-controls="view-thermostat" hidden>Thermostat</button><button role="tab" id="tab-cameras" aria-controls="view-cameras" hidden>Cameras</button></div></header><main><p id="msg" role="status"></p>
 <div id="view-home" class="view" role="region" aria-label="Home" hidden><div id="cards"></div></div>
 <div id="view-pis" class="view" role="tabpanel" aria-labelledby="tab-pis"><div id="pis"></div></div>
 <div id="view-network" class="view" role="tabpanel" aria-labelledby="tab-network" hidden><div id="network"></div></div>
 <div id="view-starlink" class="view" role="tabpanel" aria-labelledby="tab-starlink" hidden><div id="starlink"></div></div>
 <div id="view-thermostat" class="view" role="tabpanel" aria-labelledby="tab-thermostat" hidden><div id="thermostat"></div></div>
 <div id="view-cameras" class="view" role="tabpanel" aria-labelledby="tab-cameras" hidden><div id="cameras"></div></div>
+<div id="view-calendar" class="view" role="region" aria-label="Calendar" hidden><div id="calendar"></div></div>
 <div id="view-charts" class="view" role="region" aria-label="Charts" hidden><div id="charts"></div></div>
 <div id="view-weather" class="view" role="region" aria-label="Weather" hidden><div id="forecast"></div></div>
 <nav id="crumb" aria-label="Settings" hidden><button class="btn" id="up"></button><h2 id="topic"></h2></nav>
 <div id="view-settings" class="view" role="region" aria-label="Settings" hidden><div class="area" id="area-menu"></div><div class="area" id="area-pis" hidden><div id="list"></div><div class="acts" style="margin:14px 4px"><button class="btn" id="add">Add A Pi</button></div></div><div class="area" id="area-wifi" hidden></div><div class="area" id="area-screen" hidden><div class="grid opts" id="opts"><label class="opt" id="dim" hidden><span>Brightness</span><input type="range" id="level" min="10" max="100" step="5" aria-label="Screen brightness"></label></div></div><div class="area" id="area-page" hidden></div></div>
-<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="grow" hidden></div><div id="full" role="dialog" hidden></div><div id="rest" role="button" aria-label="Clock. Touch to go back" hidden><div id="rest-date"></div><div id="rest-time"></div><div id="rest-sky"></div><div id="rest-bad"></div></div><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="sheet" class="over" role="dialog" aria-labelledby="sheet-title" hidden><form id="f"><h2 id="sheet-title"></h2><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" autocomplete="off" required></label><label>Control panel password<input name="password" id="password" type="password" autocomplete="off"></label><p id="sheet-say" class="stat" role="status"></p><div class="acts"><button type="button" class="btn" id="sheet-remove">Remove</button><button type="button" class="btn" id="sheet-no">Cancel</button><button class="btn go" id="sheet-yes">Save</button></div></form></div>
+<div id="view-power" class="view" role="tabpanel" aria-labelledby="tab-power" hidden><div id="power"></div><section id="keys" hidden><h2 style="margin:20px 4px 8px">Add your EcoFlow keys</h2><p style="margin:8px 4px">On this screen's Pi, open a terminal or connect with SSH, then type:</p><p style="margin:8px 4px"><code style="font-size:24px;font-weight:700">pi-ecoflow</code></p><p class="stat" style="margin:8px 4px;max-width:640px">It asks for both keys. They stay on that Pi and are never sent over your Wi-Fi unencrypted.</p></section></div></main><nav id="pages" aria-label="Pages"><button class="btn" id="back">Previous Page</button><span id="page" class="stat"></span><button class="btn" id="next">Next Page</button></nav><div id="grow" hidden></div><div id="full" role="dialog" hidden></div><div id="rest" role="button" aria-label="Clock. Touch to go back" hidden><canvas id="rest-back" hidden></canvas><canvas id="rest-move" hidden></canvas><div id="rest-date"></div><div id="rest-day"></div><div id="rest-time"></div><div id="rest-sky"></div><div id="rest-bad"></div></div><div id="shade"></div><div id="pad" role="dialog" aria-label="ZIP code" hidden><div><p id="pad-say"></p><output id="pad-code"></output><div id="keys-0-9"></div><div class="acts"><button class="btn" id="pad-no">Cancel</button><button class="btn" id="pad-yes">Save</button></div></div></div><div id="sheet" class="over" role="dialog" aria-labelledby="sheet-title" hidden><form id="f"><h2 id="sheet-title"></h2><label>Name<input name="name" id="name" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="garage" required></label><label>Address<input name="address" id="address" placeholder="garage.local" autocapitalize="off" autocorrect="off" autocomplete="off" required></label><label>Control panel password<input name="password" id="password" type="password" autocomplete="off"></label><p id="sheet-say" class="stat" role="status"></p><div class="acts"><button type="button" class="btn" id="sheet-remove">Remove</button><button type="button" class="btn" id="sheet-no">Cancel</button><button class="btn go" id="sheet-yes">Save</button></div></form></div>
 <div id="board" class="over" role="dialog" aria-labelledby="board-title" hidden><div><p id="board-title"></p><div id="board-top"><button class="btn" id="board-no">Cancel</button><output id="board-text"></output><button class="btn" id="board-see">Show</button><button class="btn go" id="board-yes">Done</button></div><div id="board-keys"></div></div></div><div id="asleep" hidden></div><script>
 "use strict";
 // Our own icons, all on a 24 by 24 grid. They are drawn here, so a Pi needs no icon font.
@@ -3722,7 +4086,7 @@ function reopen(){if(!rebar||S.settings.theme==opened||!$("sheet").hidden||!$("p
 addEventListener("resize",()=>{if(S?.settings)paint()});document.addEventListener("visibilitychange",()=>{if(S?.settings)paint()});
 const unit=own=>S.settings.unit||own;
 const hours=t=>S.settings.clock==12?String(t).replace(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g,(_,h,m)=>(h%12||12)+":"+m+(h<12?" AM":" PM")):t;
-const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",cameras:"Cameras",weather:"Weather",settings:"Settings",charts:"Charts"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
+const NAMES={pis:"Pi Monitoring",power:"EcoFlow Power Monitoring",network:"Network Monitoring",starlink:"Starlink Monitoring",thermostat:"Thermostat",cameras:"Cameras",weather:"Weather",calendar:"Calendar",settings:"Settings",charts:"Charts"},SHORT={pis:"Raspberry Pis",power:"EcoFlow",network:"Network",starlink:"Starlink"};
 // A name you gave a tab counts everywhere. Without one, widgets and Settings use the short name.
 const nameOf=(t,short)=>S?.names?.[t]||short&&SHORT[t]||NAMES[t];
 const rename=t=>openBoard({title:"New name, up to 20 letters. Leave it empty for "+(widgets&&SHORT[t]||NAMES[t])+".",text:S.names?.[t]||"",max:20,yes:"Save",ok:()=>true,done:v=>call("name-tab",{tab:t,name:v})});
@@ -3745,7 +4109,7 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
   main(){return grid(pick("layout","Layout",S.settings.layout||"tabs",["tabs","Tabs"],["widgets","Widgets"]),...S.tabs.map((t,i)=>{const name=nameOf(t,widgets),row=t in S.settings?show(t,name):opt(name),move=(by,sign,way)=>named(el("button",{className:"btn move",textContent:sign,disabled:!S.tabs[i+by],onclick:()=>call("move-tab",{tab:t,by})}),"Move "+name+" "+way);row.classList.add("wide");row.lastChild.prepend(move(-1,"\u2191","left"),move(1,"\u2193","right"),nameButton(t));if(!(t in S.settings))row.lastChild.append(el("span",{className:"stat always",textContent:"Always on"}));return row}))},
   weather(){const gps=show("gps","GPS receiver");if(gpsWords())gps.firstChild.append(el("br"),el("span",{className:"stat",textContent:gpsWords()}));return grid(opt("ZIP code"+(S.weather.zip_name?", "+S.weather.zip_name:""),el("button",{className:"btn",textContent:S.weather.zip||"Add ZIP Code",onclick:openPad})),gps)},
   theme(){const all=el("div",{className:"grid themes"},...THEMES.map(([k,t])=>{const dot=el("span",{className:"dot"}),b=named(el("button",{className:"btn",onclick:set("theme",k)},dot,t),"Colors: "+t);dot.dataset.theme=k;b.setAttribute("aria-pressed",k==S.settings.theme);return b}));return[all,...grid(...(SKIES[S.settings.theme]?[show("motion","Moving background"),show("detail","Extra detail")]:[]),show("glass","Frosted glass"),show("trends","Small charts on the pages")),line((SKIES[S.settings.theme]?"Glass and extra detail look":"Glass looks")+" best on an iPad or a Pi 5. On the screen of a Pi 3 "+(SKIES[S.settings.theme]?"they":"it")+" can feel slow.")]},
-  clock:()=>[...grid(pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),...(kiosk?[pick("standby","Clock screen after (min)",S.settings.standby,[0,"Off"],[1,"1"],[5,"5"],[15,"15"]),opt("See the clock screen",el("button",{className:"btn",textContent:"Show Now",onclick:startRest}))]:[])),line("Wind speed follows the temperatures, in mph or km/h."),...(kiosk?[line("When nobody has touched this screen for a while, it can show a large clock, the weather and any problems. A touch brings the page back.")]:[])],
+  clock:()=>[...grid(pick("clock","Clock",S.settings.clock,[12,"12 Hour"],[24,"24 Hour"]),pick("unit","Temperatures",u,["F","\u00b0F"],["C","\u00b0C"]),...(kiosk?[pick("standby","Clock screen after (min)",S.settings.standby,[0,"Off"],[1,"1"],[5,"5"],[15,"15"]),pick("scene","Scene",S.settings.scene||"plain",["plain","Plain"],["still","Still"],["moving","Moving"]),opt("See the clock screen",el("button",{className:"btn",textContent:"Show Now",onclick:startRest}))]:[]),opt("Calendar",el("button",{className:"btn",textContent:"Open",onclick:()=>go("calendar")}))),line("Wind speed follows the temperatures, in mph or km/h."),...(kiosk?[line("When nobody touches this screen for a while, it can show a large clock, the weather and any problems. Still and Moving add a picture for the season or US holiday. If Moving is slow on a Pi 3, choose Still.")]:[])],
   history:()=>[...grid(show("record","Keep history"),show("minutes","Keep every minute")),...(T?.problem?[line(T.problem)]:[]),line("Every reading is kept for 30 days on "+here()+", with its low, average and high for each 5 minutes. With Keep Every Minute on, the last 7 days are also kept minute by minute."),line("A tab that is off is not read, so it adds nothing to the history. The history also shows when doors opened and things moved, to anyone with this password."),el("div",{className:"acts",style:"margin:14px 4px"},sureButton(0,"history-erase","Erase History","Tap Again To Erase"))],
   boot(){const b=S.boot,on=b.straight,skip=named(el("button",{className:"btn",textContent:on?"On":"Off",onclick:()=>call("boot",{straight:!on})}),"Skip the desktop");skip.setAttribute("role","switch");skip.setAttribute("aria-checked",on);
    return[...grid(opt("Skip the desktop",skip),...(kiosk?[opt("Desktop, until the next restart",el("button",{className:"btn",textContent:"Open Desktop",onclick:()=>call("desktop",{})}))]:[]),opt("Restart this Pi",sureButton(0,"reboot","Reboot","Tap Again To Reboot")),opt("Remote terminal (SSH)",el("span",{className:b.ssh?"stat":"hot",textContent:b.ssh?"On":"Off"}))),
@@ -3938,7 +4302,7 @@ const SMALLEST=innerHeight<400?.6:.7,kiosk=location.hostname=="localhost",fitted
 function blocks(box){return[...box.children].flatMap(e=>e.hidden||!e.getClientRects().length?[]:e.matches(".grid,.menu,.area,section,#pis,#power,#network,#starlink,#thermostat,#cameras,#forecast,#charts,#list")?blocks(e):[e])}
 let measured="";
 function tabs(){const key=[$("tabs").textContent,$("tabs").className.replace("long","").trim(),$("tabs").offsetWidth,document.documentElement.dataset.theme].join("|");if(key==measured)return;measured=key;const all=[...$("tabs").children].filter(b=>b.offsetWidth),l=$("tabs").classList;l.remove("long");l.toggle("long",all.some(b=>b.scrollWidth>b.clientWidth+1||b.getBoundingClientRect().right>innerWidth||innerWidth>700&&parseFloat(getComputedStyle(b).fontSize)<12))}
-function fit(){if(!kiosk||resting)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}if(v.id=="view-charts"&&spot()?.k){v.style.setProperty("--z",1);$("pages").classList.remove("on");$("charts").style.height=main.getBoundingClientRect().bottom-8-$("charts").getBoundingClientRect().top+"px";document.querySelector("#charts .plot")?.redo?.();return}$("charts").style.height="";if(v.id=="view-cameras"){v.style.setProperty("--z",1);if(spread()){$("pages").classList.remove("on");v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));return}}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
+function fit(){if(!kiosk||resting)return;tabs();const main=document.querySelector("main"),v=document.querySelector(".view:not([hidden])");if(v.id=="view-home"){$("pages").classList.remove("on");$("cards").style.height=main.getBoundingClientRect().bottom-8-$("cards").getBoundingClientRect().top+"px";return}if(v.id=="view-calendar"){v.style.setProperty("--z",1);$("pages").classList.remove("on");$("calendar").style.height=main.getBoundingClientRect().bottom-8-$("calendar").getBoundingClientRect().top+"px";return}if(v.id=="view-charts"&&spot()?.k){v.style.setProperty("--z",1);$("pages").classList.remove("on");$("charts").style.height=main.getBoundingClientRect().bottom-8-$("charts").getBoundingClientRect().top+"px";document.querySelector("#charts .plot")?.redo?.();return}$("charts").style.height="";if(v.id=="view-cameras"){v.style.setProperty("--z",1);if(spread()){$("pages").classList.remove("on");v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));return}}const f=fitted[v.id+(v.id=="view-settings"?area:"")]??={z:1,page:0,since:0};
  const room=()=>main.getBoundingClientRect().bottom-8-v.getBoundingClientRect().top,tall=()=>v.getBoundingClientRect().height,at=z=>{v.style.setProperty("--z",z);return tall()<=room()+.5};
  v.querySelectorAll(".away").forEach(e=>e.classList.remove("away"));$("pages").classList.remove("on");
  // Growing back waits a while, so the text does not keep changing size.
@@ -3967,17 +4331,17 @@ const AREAS=["menu","pis","wifi","screen","page"];
 function openArea(a,from){a={network:"wifi",starlink:"menu"}[a]||a;if(!kiosk&&(a=="wifi"||a=="screen"))a="menu";from=a=="menu"?[]:from||["menu"];area=a;trail=from;shown="";if(S)options(myUnit());for(const k of AREAS)$("area-"+k).hidden=k!=(AREAS.includes(a)?a:"page");crumb();first();if(a=="wifi"&&S?.wifi&&!S.wifi.busy&&Date.now()-searched>20000){searched=Date.now();call("wifi-scan",{})}else fit()}
 function crumb(){$("crumb").classList.toggle("top",area=="menu");const say=k=>k=="menu"?"Settings":S&&topics().find(([t])=>t==k)?.[1]||"",back=trail.at(-1);$("topic").textContent=say(area);$("up").hidden=!back;$("up").textContent="\u2039 "+(back=="menu"?"All Settings":back?say(back):"")}
 $("up").onclick=()=>{openArea(trail.at(-1),trail.slice(0,-1));scrollTo(0,0)};
-const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","weather","charts","settings"];
+const VIEWS=["home","pis","power","network","starlink","thermostat","cameras","weather","calendar","charts","settings"];
 // With widgets, the home page takes the place of the row of tabs.
 let tab="pis",before="pis",widgets=false;try{widgets=localStorage.layout=="widgets"}catch{}
 const place=()=>location.hash.slice(1);
 const shows=v=>!$("tab-"+v)?.hidden&&(v!="home"||widgets);
-function view(){const on=VIEWS.find(v=>place().split("/")[0]==v&&shows(v)&&(v!="charts"||spot()))||(widgets?"home":S?.tabs?.find(shows)||"pis"),extra=on=="settings";if(!extra)tab=on;if(!extra&&on!="weather"&&on!="charts")before=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}
- document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");full();$("settings").lastChild.textContent=extra?"Done":"Settings";$("settings").classList.toggle("done",extra);$("home").hidden=extra&&tab=="home";$("tab-"+on)?.scrollIntoView({inline:"center",block:"nearest"});$("crumb").hidden=!extra;title();if(on=="charts"){loadChart()}fit()}
-function title(){const on=VIEWS.find(v=>!$("view-"+v).hidden);$("date").textContent=on=="charts"&&widgets?nameOf(backTo(spot()?.g||"net"),true):widgets&&on!="home"?nameOf(on,true):S?.date||""}
+function view(){const on=VIEWS.find(v=>place().split("/")[0]==v&&shows(v)&&(v!="charts"||spot()))||(widgets?"home":S?.tabs?.find(shows)||"pis"),extra=on=="settings";if(!extra)tab=on;if(!extra&&on!="weather"&&on!="calendar"&&on!="charts")before=on;for(const v of VIEWS){$("view-"+v).hidden=v!=on;$("tab-"+v)?.setAttribute("aria-selected",v==on)}
+ document.documentElement.classList.toggle("widgets",widgets);document.documentElement.classList.toggle("inside",widgets&&on!="home");full();$("settings").lastChild.textContent=extra?"Done":"Settings";$("settings").classList.toggle("done",extra);$("home").hidden=extra&&tab=="home";$("tab-"+on)?.scrollIntoView({inline:"center",block:"nearest"});$("crumb").hidden=!extra;title();if(on=="calendar"&&S){month=picked=own=null;calendar()}if(on=="charts"){loadChart()}fit()}
+function title(){const on=VIEWS.find(v=>!$("view-"+v).hidden),named=widgets&&on!="home";$("day").disabled=named;$("day").setAttribute("aria-label",named?nameOf(on,true):(S?.date||"")+". Calendar");$("day").textContent=on=="charts"&&widgets?nameOf(backTo(spot()?.g||"net"),true):widgets&&on!="home"?nameOf(on,true):S?.date||""}
 const go=v=>{history.pushState(null,"","#"+v);first();view();scrollTo(0,0)};
 for(const v of VIEWS)if($("tab-"+v))$("tab-"+v).onclick=()=>go(v);
-$("settings").onclick=()=>{if($("settings").classList.contains("done"))return go(tab);openArea(tab=="home"?"menu":tab);go("settings")};$("weather").onclick=()=>go($("view-weather").hidden?"weather":before);
+$("settings").onclick=()=>{if($("settings").classList.contains("done"))return go(tab);openArea(tab=="home"?"menu":tab);go("settings")};$("now").onclick=()=>{openArea("clock");go("settings")};$("day").onclick=()=>go($("view-calendar").hidden?"calendar":before);$("weather").onclick=()=>go($("view-weather").hidden?"weather":before);
 // A widget grows into its page, and the page shrinks back into it. One plain box moves, so a Pi 3 can keep up.
 function grow(v,open){const c=$("card-"+v),from=open&&c?.getBoundingClientRect();go(open?v:"home");
  const small=from||c?.getBoundingClientRect();if(!small?.width||matchMedia("(prefers-reduced-motion:reduce)").matches||!$("grow").animate)return;
@@ -4144,7 +4508,7 @@ function cards(){const list=S.tabs.filter(shows),box=$("cards");if([...box.child
   const lines=S.settings.trends!==false&&LINES[v]&&trend(LINES[v]().filter(known));b.innerHTML=lines||"";b.append(el("span",{},el("span",{className:"name"},icon(v),S.names?.[v]||c.name||NAMES[v]),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less,c])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0],...(c?{className:"mine",style:"--c:"+c}:{})}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))));if(v=="pis")between(b)}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("time").textContent=hours(S.time);title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.boot,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("now").textContent=hours(S.time);$("now").setAttribute("aria-label",hours(S.time)+". Clock settings");title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();if(!$("view-calendar").hidden)calendar();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.boot,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
@@ -4168,7 +4532,7 @@ $("f").onsubmit=async e=>{e.preventDefault();const q=Object.fromEntries(new Form
 if(kiosk)for(const[id,title]of[["name","Name"],["address","Address, such as garage.local or 192.168.1.20"],["password","Control panel password"]]){const e=$(id);e.readOnly=true;e.onclick=()=>openBoard({title,text:e.value,secret:id=="password",ok:()=>true,done:v=>{e.value=v.trim();return true}});e.onkeydown=k=>{if(k.key=="Enter"){k.preventDefault();e.onclick()}}}
 // Dims after a while without a touch. The touch that wakes the screen presses nothing else.
 let touched=Date.now();for(const e of["pointerdown","pointermove","keydown"])addEventListener(e,()=>{touched=Date.now()},{capture:true,passive:true});
-const wake=()=>{touched=Date.now();slept=0;if(resting){resting=false;$("rest").hidden=true;draw();fit()}if(S.screen?.asleep)call("sleep",{on:false})};for(const i of["asleep","rest"]){$(i).onclick=wake;$(i).onpointerup=()=>setTimeout(wake,80)}
+const wake=()=>{touched=Date.now();slept=0;if(resting){resting=false;$("rest").hidden=true;scenery();draw();fit()}if(S.screen?.asleep)call("sleep",{on:false})};for(const i of["asleep","rest"]){$(i).onclick=wake;$(i).onpointerup=()=>setTimeout(wake,80)}
 addEventListener("keydown",e=>{if(!resting&&!(kiosk&&S?.screen?.asleep))return;e.preventDefault();e.stopImmediatePropagation();wake()},true);
 // Everything that needs a look, the worst first. While the internet is down, what depends on it is not listed too.
 function troubles(){if(offline)return[[3,"Command Center is not answering"]];const all=[],say=(n,words)=>all.push([n,words]),down=S.internet?.up===false,far=(name,problem)=>{if(problem&&!down)say(1,name+" can't be reached")},own=S.system.id&&S.pis.some(p=>p.state?.system.id==S.system.id);
@@ -4180,12 +4544,196 @@ function troubles(){if(offline)return[[3,"Command Center is not answering"]];con
  if(shows("thermostat")&&S.thermostat?.signed){const t=S.thermostat,r=t.reading;far("The thermostat",t.problem);if(r&&!r.connected)say(1,"The thermostat is not connected");if(r?.alert)say(1,"The thermostat has a message")}
  if(shows("cameras")&&S.arlo?.signed){far("Arlo",S.arlo.problem);for(const c of S.arlo.cameras){if(c.online===false)say(1,c.name+" is not connected");else if(c.battery!=null&&c.battery<=20&&!c.charging)say(1,c.name+" battery is at "+c.battery+"%")}}
  return all.sort((a,b)=>b[0]-a[0])}
+// ---- The calendar: US holidays, worked out from the rules, so no list has to be kept up to date. ----
+const midday=(y,m,d)=>new Date(y,m,d,12),nth=(y,m,day,n)=>{const first=midday(y,m,1);return midday(y,m,1+(day-first.getDay()+7)%7+(n-1)*7)},lastOf=(y,m,day)=>{const end=midday(y,m+1,0);return midday(y,m,end.getDate()-(end.getDay()-day+7)%7)},plus=(d,n)=>midday(d.getFullYear(),d.getMonth(),d.getDate()+n),dayKey=d=>d.getFullYear()*10000+(d.getMonth()+1)*100+d.getDate();
+function easter(y){const a=y%19,b=y/100|0,c=y%100,d=b>>2,e=b%4,g=(8*b+13)/25|0,h=(19*a+b-d-g+15)%30,i=c>>2,k=c%4,l=(32+2*e+2*i-h-k)%7,m=(a+11*h+22*l)/451|0,n=h+l-7*m+114;return midday(y,(n/31|0)-1,n%31+1)}
+// true: a federal holiday, when banks and post offices close.
+const holidays=y=>[[midday(y,0,1),"New Year's Day",true],[nth(y,0,1,3),"Martin Luther King Jr. Day",true],[midday(y,1,14),"Valentine's Day"],[nth(y,1,1,3),"Presidents' Day",true],[nth(y,2,0,2),"Clocks go forward"],[midday(y,2,17),"St. Patrick's Day"],[easter(y),"Easter"],[nth(y,4,0,2),"Mother's Day"],[lastOf(y,4,1),"Memorial Day",true],[midday(y,5,19),"Juneteenth",true],[nth(y,5,0,3),"Father's Day"],[midday(y,6,4),"Independence Day",true],[nth(y,8,1,1),"Labor Day",true],[nth(y,9,1,2),"Columbus Day, Indigenous Peoples' Day",true],[midday(y,9,31),"Halloween"],[nth(y,10,0,1),"Clocks go back"],[midday(y,10,11),"Veterans Day",true],[nth(y,10,4,4),"Thanksgiving",true],[midday(y,11,24),"Christmas Eve"],[midday(y,11,25),"Christmas Day",true],[midday(y,11,31),"New Year's Eve"]].sort((a,b)=>a[0]-b[0]);
+const holidaysOn=d=>holidays(d.getFullYear()).filter(([x])=>dayKey(x)==dayKey(d)).map(x=>x[1]);
+let pretend=null;const today=()=>pretend||new Date();
+// Which scene the clock screen shows on a day: a holiday, some of them from a few days before, or else the season.
+function sceneOf(d){const y=d.getFullYear(),k=dayKey(d),from=(a,b)=>k>=dayKey(a)&&k<=dayKey(b),on=n=>holidays(y).find(x=>x[1]==n)[0],thanks=on("Thanksgiving"),egg=easter(y);
+ for(const[key,a,b]of[["newyear",midday(y,11,31),midday(y,11,31)],["newyear",midday(y,0,1),midday(y,0,1)],["valentine",midday(y,1,10),midday(y,1,14)],["flag",on("Presidents' Day"),on("Presidents' Day")],["easter",plus(egg,-5),egg],["patrick",midday(y,2,14),midday(y,2,17)],["flag",on("Memorial Day"),on("Memorial Day")],["juneteenth",midday(y,5,19),midday(y,5,19)],["fourth",midday(y,6,2),midday(y,6,4)],["flag",on("Labor Day"),on("Labor Day")],["halloween",midday(y,9,18),midday(y,9,31)],["flag",midday(y,10,11),midday(y,10,11)],["thanks",plus(thanks,-3),thanks],["christmas",midday(y,11,1),midday(y,11,26)]])if(from(a,b))return key;
+ return["winter","winter","spring","spring","spring","summer","summer","summer","fall","fall","fall","winter"][d.getMonth()]}
+// ---- The scenes. Each draws what stands still once, and returns what draws the moving part at a time t, in seconds. ----
+const SCENES=(()=>{const R=Math.random,TAU=Math.PI*2,sin=Math.sin,cos=Math.cos,many=(n,f)=>Array.from({length:n},(_,i)=>f?f(i):[R(),R(),R(),R()]),hash=n=>{const x=sin(n*127.1+3.7)*43758.5453;return x-Math.floor(x)};
+ const sky=(c,w,h,...k)=>{const g=c.createLinearGradient(0,0,0,h);k.forEach((x,i)=>g.addColorStop(i/(k.length-1),x));c.fillStyle=g;c.fillRect(0,0,w,h)},glow=(c,x,y,r,color)=>{const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,color);g.addColorStop(1,color.slice(0,7)+"00");c.fillStyle=g;c.fillRect(x-r,y-r,r*2,r*2)};
+ const disc=(c,x,y,r,color)=>{c.fillStyle=color;c.beginPath();c.arc(x,y,r,0,TAU);c.fill()},oval=(c,x,y,a,b,color,turn=0)=>{c.fillStyle=color;c.beginPath();c.ellipse(x,y,a,b,turn,0,TAU);c.fill()},shape=(c,color,...p)=>{c.fillStyle=color;c.beginPath();p.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y));c.closePath();c.fill()},at=(c,x,y,turn,size,f)=>{c.save();c.translate(x,y);c.rotate(turn);c.scale(size,size);f();c.restore()};
+ const stars=(c,w,h,n,to=.6)=>{for(let i=0;i<n;i++)disc(c,R()*w,R()*h*to,.4+R()*.9,`rgba(235,240,255,${.25+R()*.6})`)};
+ const moon=(c,x,y,r,color="#f2ecd8")=>{glow(c,x,y,r*4.5,"#cdd8ff38");disc(c,x,y,r,color);for(const[a,b,s]of[[-.35,-.25,.2],[.3,.15,.26],[-.1,.45,.14],[.35,-.45,.11]])disc(c,x+a*r,y+b*r,s*r,"#00000014")};
+ const heart=(c,color)=>{c.fillStyle=color;c.beginPath();c.moveTo(0,.9);c.bezierCurveTo(-1.5,-.1,-.85,-1.1,0,-.4);c.bezierCurveTo(.85,-1.1,1.5,-.1,0,.9);c.fill()};
+ const star=(c,x,y,r,color,n=5,inner=.4)=>{c.fillStyle=color;c.beginPath();for(let i=0;i<n*2;i++){const a=i*Math.PI/n-Math.PI/2,q=i%2?r*inner:r;c.lineTo(x+cos(a)*q,y+sin(a)*q)}c.fill()};
+ // A pine with snow on its branches.
+ const fir=(c,x,y,s,color,snow)=>{c.fillStyle="#2a1b14";c.fillRect(x-s*.035,y-s*.12,s*.07,s*.14);for(let i=3;i>=0;i--){const top=y-s+i*s*.2,half=s*(.13+i*.07),low=top+s*.33;shape(c,color,[x,top],[x+half,low],[x-half,low]);if(snow){c.fillStyle=snow;c.beginPath();c.moveTo(x,top);c.lineTo(x+half*.55,top+s*.18);c.quadraticCurveTo(x+half*.25,top+s*.14,x+half*.1,top+s*.21);c.quadraticCurveTo(x-half*.2,top+s*.12,x-half*.5,top+s*.17);c.fill()}}};
+ const fall=(p,t,w,h,speed,sway)=>{const y=(p[1]*(h+60)+t*speed*(.6+p[2]*.8))%(h+60)-30;return[p[0]*w+sin(t*(.4+p[3]*.6)+p[0]*20)*sway,y]};
+ const snowfall=(w,h)=>{const all=many(Math.min(170,Math.round(w*h/5200)));return(c,t)=>{all.forEach((p,i)=>{const near=i%3,[x,y]=fall(p,t,w,h,[22,38,62][near],[8,14,24][near]);disc(c,x,y,[1,1.7,2.8][near],["#ffffff80","#ffffffb8","#ffffffdd"][near])})}};
+ const pumpkin=(c,x,y,s,face)=>{for(const[a,b,k]of[[-.62,.42,"#a84a0c"],[.62,.42,"#a84a0c"],[-.34,.46,"#c85e12"],[.34,.46,"#c85e12"],[0,.44,"#e07520"]])oval(c,x+a*s,y-s*.6,b*s,s*.6,k);c.strokeStyle="#4c6a24";c.lineWidth=s*.15;c.lineCap="round";c.beginPath();c.moveTo(x,y-s*1.15);c.quadraticCurveTo(x,y-s*1.4,x+s*.2,y-s*1.45);c.stroke();if(face)carve(c,x,y,s,"#2a0d02")};
+ const carve=(c,x,y,s,color)=>{for(const k of[-1,1])shape(c,color,[x+k*s*.36,y-s*.95],[x+k*s*.56,y-s*.66],[x+k*s*.18,y-s*.66]);shape(c,color,[x,y-s*.68],[x+s*.1,y-s*.54],[x-s*.1,y-s*.54]);c.fillStyle=color;c.beginPath();c.moveTo(x-s*.62,y-s*.48);c.quadraticCurveTo(x,y-s*.3,x+s*.62,y-s*.48);c.quadraticCurveTo(x+s*.4,y-s*.1,x+s*.2,y-s*.14);c.lineTo(x+s*.16,y-s*.26);c.lineTo(x,y-s*.24);c.lineTo(x-s*.06,y-s*.1);c.quadraticCurveTo(x-s*.45,y-s*.12,x-s*.62,y-s*.48);c.fill()};
+ const leaf=(c,color)=>{c.fillStyle=color;c.beginPath();c.moveTo(0,-1);c.bezierCurveTo(.75,-.55,.7,.35,0,.8);c.bezierCurveTo(-.7,.35,-.75,-.55,0,-1);c.fill();c.strokeStyle="#0003";c.lineWidth=.1;c.beginPath();c.moveTo(0,-.8);c.lineTo(0,1.25);c.stroke()};
+ const maple=(c,color)=>{c.fillStyle=color;c.beginPath();for(const[x,y]of[[0,-1.1],[.22,-.6],[.5,-.75],[.45,-.3],[1,-.35],[.75,0],[.9,.2],[.35,.45],[.4,.7],[.06,.6],[.06,1.1],[-.06,1.1],[-.06,.6],[-.4,.7],[-.35,.45],[-.9,.2],[-.75,0],[-1,-.35],[-.45,-.3],[-.5,-.75],[-.22,-.6]])c.lineTo(x,y);c.fill()};
+ const LEAVES=["#d9541e","#e88a1a","#c23a1c","#efb02e","#a8501c"],leaves=(w,h,n)=>{const all=many(Math.min(46,n||Math.round(w*h/15000)));return(c,t)=>all.forEach((p,i)=>{const[x,y]=fall(p,t,w,h,34,46);at(c,x,y,sin(t*(.7+p[3])+i)*1.4+i,Math.min(w,h)*(.012+p[2]*.014),()=>{c.scale(.45+.55*Math.abs(cos(t*(.8+p[2])+i)),1);(i%2?maple:leaf)(c,LEAVES[i%5])})})};
+ const fallLand=(c,w,h)=>{sky(c,w,h,"#160d1f","#4a2030","#7a3a1c");const s=Math.min(w,h);glow(c,w*.5,h*.86,s*.9,"#ff9a3c40");ridge(c,w,h,.82,.08,"#4a2418",.8);ridge(c,w,h,.9,.06,"#341710",2.2);const tree=(x,y,z,k)=>{c.strokeStyle="#1d0f0a";c.lineCap="round";for(const[a,b,l]of[[0,-1,.1],[-.28,-1.1,.05],[.3,-1.15,.05]]){c.lineWidth=z*l;c.beginPath();c.moveTo(x,y);c.quadraticCurveTo(x,y-z*.5,x+a*z,y+b*z);c.stroke()}for(let i=0;i<46;i++){const q=R()*TAU,r=Math.sqrt(R())*z*.62;disc(c,x+cos(q)*r,y-z*1.25+sin(q)*r*.78,z*(.07+R()*.09),LEAVES[(i+k)%5]+(i%3?"cc":"88"))}};
+  tree(w*.07,h*.97,s*.36,0);tree(w*.94,h*.96,s*.42,2);tree(w*.2,h*.92,s*.17,1);tree(w*.8,h*.91,s*.15,3);ridge(c,w,h,.975,.03,"#1f0d08",.3)};
+ const skyline=(c,w,h,dark)=>{const s=Math.min(w,h);for(const[top,tone,lit]of[[.2,"#141a3a",0],[.13,dark,.42]]){let x=-5;while(x<w){const a=s*(.05+R()*.075),b=h*(top*(.45+R()*.9));c.fillStyle=tone;c.fillRect(x,h-b,a+1,b);if(R()<.25)c.fillRect(x+a*.46,h-b-s*.05,a*.08,s*.05);if(lit)for(let i=x+a*.16;i<x+a*.8;i+=a*.24)for(let j=h-b+s*.018;j<h-4;j+=s*.026)if(R()<lit){c.fillStyle=R()<.75?"#ffd98a90":"#a9d0ff70";c.fillRect(i,j,a*.1,s*.011)}x+=a}}};
+ const fireworks=(w,h,colors)=>{const s=Math.min(w,h),shells=5,P=3.6;return(c,t)=>{for(let i=0;i<shells;i++){const q=t/P+i/shells,n=Math.floor(q)*shells+i,u=(q%1)*P,x=w*(.1+.8*hash(n)),y=h*(.12+.4*hash(n+.5)),k=colors[Math.floor(hash(n+.3)*colors.length)],k2=colors[Math.floor(hash(n+.8)*colors.length)];
+   if(u<.8){const v=1-(1-u/.8)**2;for(let j=0;j<5;j++){const z=Math.max(0,v-j*.035);disc(c,x+sin(z*9+n)*2,h-(h-y)*z,1.9-j*.3,"#ffe0a0")}continue}
+   const v=(u-.8)/(P-.8),size=s*(.17+.15*hash(n+.7)),open=1-(1-Math.min(1,v*1.35))**3,fade=Math.max(0,1-v)**1.3;if(v<.12)glow(c,x,y,size*1.2,k+"66");c.globalAlpha=fade;const rays=hash(n+.2)<.5?26:34;for(let j=0;j<rays;j++){const a=j/rays*TAU+n,ring=j%2?1:.62,q=size*open*ring;for(let m=0;m<4;m++){const z=Math.max(0,q-m*size*.05*(1-v*.4));disc(c,x+cos(a)*z,y+sin(a)*z+v*v*size*.55,(2.3-m*.45)*(v>.6&&(j+Math.floor(t*12))%3==0?.3:1),j%2?k:k2)}}c.globalAlpha=1}}};
+ const grass=(c,w,h,y,colors,n,tall)=>{c.lineCap="round";for(let i=0;i<n;i++){const x=R()*w,b=h*tall*(.5+R()),lean=(R()-.5)*h*.03;c.strokeStyle=colors[i%colors.length];c.lineWidth=1.5+R()*2;c.beginPath();c.moveTo(x,h*y+h*.05);c.quadraticCurveTo(x,h*y-b*.5,x+lean,h*y-b);c.stroke()}};
+ const flower=(c,x,y,r,color,heart="#ffd766")=>{for(let i=0;i<5;i++){const a=i/5*TAU-Math.PI/2;disc(c,x+cos(a)*r*.62,y+sin(a)*r*.62,r*.48,color)}disc(c,x,y,r*.32,heart)};
+ // Flowers on stems that sway, all from one side to the other.
+ const meadow=(w,h,n)=>{const s=Math.min(w,h),all=many(n,i=>{const edge=R()**1.4*.42;return{x:w*(i%2?edge:1-edge),tall:s*(.06+R()*.12),r:s*(.011+R()*.013),k:["#f49ac1","#fff0f5","#c9a2ff","#ffd166","#ff8f8f"][i%5],a:R()*7}});return(c,t)=>{c.lineCap="round";for(const f of all){const x=f.x+sin(t*.9+f.a+f.x*.01)*f.tall*.13,y=h*.975-f.tall;c.strokeStyle="#3f7a3f";c.lineWidth=2;c.beginPath();c.moveTo(f.x,h);c.quadraticCurveTo(f.x,y+f.tall*.5,x,y);c.stroke();flower(c,x,y,f.r,f.k)}}};
+ const winter=(c,w,h,moonAt=.84)=>{const s=Math.min(w,h);sky(c,w,h,"#050918","#0f1d42","#28406f");stars(c,w,h,120);if(moonAt)moon(c,w*moonAt,h*.17,s*.07);ridge(c,w,h,.82,.1,"#22335f",.4);ridge(c,w,h,.89,.06,"#33487a",2);for(let i=0;i<w/38;i++){const x=R()*w,e=Math.abs(x/w-.5)*2;if(e>.35)fir(c,x,h*(.9+R()*.03),s*(.07+e*.1),"#152a3c","#6d84b4")}};
+ const cabin=(c,x,y,s)=>{glow(c,x+s*.4,y-s*.2,s*1.3,"#ffb84d44");c.fillStyle="#3a2318";c.fillRect(x,y-s*.42,s*.8,s*.44);c.fillStyle="#2b1911";for(let i=1;i<5;i++)c.fillRect(x,y-s*.42+i*s*.085,s*.8,1.5);c.fillStyle="#4a2d20";c.fillRect(x+s*.56,y-s*.9,s*.11,s*.3);shape(c,"#8ba0cc",[x-s*.1,y-s*.4],[x+s*.4,y-s*.82],[x+s*.9,y-s*.4]);c.fillStyle="#ffcf70";c.fillRect(x+s*.12,y-s*.29,s*.18,s*.16);c.fillRect(x+s*.52,y-s*.29,s*.16,s*.31);c.fillStyle="#3a2318";c.fillRect(x+s*.2,y-s*.29,1.5,s*.16);c.fillRect(x+s*.12,y-s*.215,s*.18,1.5)};
+ const smoke=(x,y,s)=>(c,t)=>{for(let i=0;i<6;i++){const u=(t*.16+i/6)%1;disc(c,x+sin(u*5+i)*s*.05+u*s*.35,y-u*s*.9,s*(.04+u*.1),`rgba(190,205,235,${.3*(1-u)*Math.min(1,u*6)})`)}};
+ const both=(...f)=>(c,t)=>{for(const x of f)x(c,t)};
+ const BULBS=["#ff5a5a","#ffd24a","#57d977","#5aa9ff","#ff8ae0"];
+ return{
+  winter(c,w,h){const s=Math.min(w,h),z=s*.24,x=w*.1,y=h*.93;winter(c,w,h);cabin(c,x,y,z);ridge(c,w,h,.965,.03,"#4a6196",1);return both(smoke(x+z*.61,y-z*.92,z),snowfall(w,h))},
+  christmas(c,w,h){const s=Math.min(w,h),z=s*.24,x=w*.06,y=h*.93,tx=w*.88,ty=h*.965,T=s*.56;winter(c,w,h,0);cabin(c,x,y,z);ridge(c,w,h,.965,.03,"#4a6196",1);glow(c,tx,ty-T*.45,T*.75,"#ffd98a30");fir(c,tx,ty,T,"#17502f","#9fb6de66");star(c,tx,ty-T*1.02,T*.075,"#ffdf70");for(const[a,b,k]of[[-.24,.13,"#c43a3a"],[-.08,.1,"#3f77d0"],[.12,.14,"#d9a53a"]]){c.fillStyle=k;c.fillRect(tx+a*T,ty-b*T+T*.02,T*.13,b*T);c.fillStyle="#fff9";c.fillRect(tx+a*T+T*.055,ty-b*T+T*.02,T*.02,b*T)}
+   const lights=[];for(let i=0;i<4;i++)for(let j=0;j<=i+2;j++){const half=T*(.1+i*.062),v=j/(i+2)*2-1;lights.push([tx+v*half,ty-T+T*(.27+i*.2)-(1-v*v)*-T*.03,(i*3+j)%5])}
+   const n=Math.max(9,Math.round(w/62)),string=many(n,i=>{const u=(i+.5)/n,span=u*3%1;return[u*w,h*.012+4*span*(1-span)*h*.055,i%5]});c.strokeStyle="#0a1a12";c.lineWidth=2.5;c.beginPath();for(let x=0;x<=w;x+=6){const q=x/w*3%1;c.lineTo(x,h*.006+4*q*(1-q)*h*.055)}c.stroke();
+   const twinkle=(c,t)=>{for(const[i,[x,y,k]]of[...lights,...string].entries()){const big=i>=lights.length,on=.45+.55*Math.max(0,sin(t*1.7+k*1.26+(big?0:i*.4))),r=big?s*.011:T*.013;c.globalAlpha=on*.35;disc(c,x,y+(big?r:0),r*2.6,BULBS[k]);c.globalAlpha=.4+on*.6;disc(c,x,y+(big?r:0),r,BULBS[k])}c.globalAlpha=.6+.4*sin(t*2);glow(c,tx,ty-T*1.02,T*.2,"#ffe9a0aa");c.globalAlpha=1};
+   return both(twinkle,smoke(x+z*.61,y-z*.92,z),snowfall(w,h))},
+  newyear(c,w,h){sky(c,w,h,"#04050f","#0b1030","#26204f");stars(c,w,h,90);skyline(c,w,h,"#080b1c");return fireworks(w,h,["#ffd35c","#fff1c4","#7ad0ff","#ff7ab8","#b48cff","#6ff0b0"])},
+  fourth(c,w,h){sky(c,w,h,"#03050f","#0a1230","#1c2350");stars(c,w,h,90);skyline(c,w,h,"#070a18");return fireworks(w,h,["#ff4d57","#ffffff","#5b8cff"])},
+  valentine(c,w,h){const s=Math.min(w,h);sky(c,w,h,"#1c0414","#4a0a2c","#7a1638");for(let i=0;i<16;i++)glow(c,R()*w,R()*h,s*(.06+R()*.16),["#ff5a8a26","#ffb0c81c","#ff304f22"][i%3]);const all=many(Math.min(34,Math.round(w*h/14000)));return(c,t)=>all.forEach((p,i)=>{const z=s*(.014+p[2]*p[2]*.05),y=h+z*2-(p[1]*(h+z*4)+t*(16+p[2]*26))%(h+z*4);c.globalAlpha=.4+.5*p[3];at(c,p[0]*w+sin(t*.6+i)*18,y,sin(t*.8+i)*.3,z*(1+.05*sin(t*3+i)),()=>heart(c,["#ff4d7a","#ff8fae","#e0244f","#ffc2d3"][i%4]));c.globalAlpha=1})},
+  patrick(c,w,h){const s=Math.min(w,h);sky(c,w,h,"#031410","#07332a","#14553a");const px=w*.88,py=h*.95,r=Math.max(w*.55,h*.8);["#e0483f","#f08a2c","#f2cf3a","#3fb45c","#3f86e0","#8a5ad0"].forEach((k,i)=>{c.strokeStyle=k+"66";c.lineWidth=s*.022;c.beginPath();c.arc(px-r,py,r-i*s*.022,Math.PI,TAU);c.stroke()});ridge(c,w,h,.88,.06,"#0f4a2c",.5);ridge(c,w,h,.95,.04,"#0a3420",2.2);const z=s*.1;for(let i=0;i<24;i++)disc(c,px+(R()-.5)*z*1.7,py-z*.95-R()*z*.4*(1-Math.abs(i%2)),z*.14,i%2?"#ffcf3f":"#e8a91e");oval(c,px,py-z*.35,z,z*.7,"#0c0f12");c.fillStyle="#1b2126";c.fillRect(px-z*1.02,py-z*.98,z*2.04,z*.2);
+   const all=many(Math.min(30,Math.round(w*h/17000)));return(c,t)=>{all.forEach((p,i)=>{const[x,y]=fall(p,t,w,h,24,30);at(c,x,y,t*(p[3]-.5)*1.4+i,s*(.012+p[2]*.016),()=>{c.strokeStyle="#4fae5a";c.lineWidth=.22;c.beginPath();c.moveTo(0,0);c.quadraticCurveTo(.1,1,.5,1.6);c.stroke();for(const a of[0,2.094,4.189]){c.save();c.rotate(a);c.translate(0,-.75);c.scale(.72,.8);heart(c,i%3?"#4fc26a":"#2f9a50");c.restore()}})});for(let i=0;i<4;i++){const q=(t*.5+i/4)%1;c.globalAlpha=sin(q*Math.PI);star(c,px+(hash(i+Math.floor(t*.5+i/4)*7)-.5)*z*1.6,py-z*1.1,z*.2,"#fff6c8",4,.2);c.globalAlpha=1}}},
+  spring(c,w,h){const s=Math.min(w,h);sky(c,w,h,"#141230","#40295a","#8a4a6a");glow(c,w*.5,h*.95,s*.9,"#ffb3a040");ridge(c,w,h,.86,.06,"#2c3a3a",.8);ridge(c,w,h,.94,.04,"#1d2e24",2);grass(c,w,h,.97,["#2c5a34","#3a7040","#234a2c"],Math.round(w/5),.05);
+   const branch=(x,y,a,len,wide)=>{const x2=x+cos(a)*len,y2=y+sin(a)*len;c.strokeStyle="#2a1622";c.lineCap="round";c.lineWidth=wide;c.beginPath();c.moveTo(x,y);c.quadraticCurveTo((x+x2)/2+len*.06,(y+y2)/2-len*.08,x2,y2);c.stroke();if(wide>s*.004)for(const k of[-.45,.38])branch(x+(x2-x)*(.5+R()*.4),y+(y2-y)*(.5+R()*.4),a+k*(.7+R()*.5),len*.55,wide*.55);for(let i=0;i<4;i++)flower(c,x2+(R()-.5)*len*.45,y2+(R()-.5)*len*.35,s*(.013+R()*.009),["#ffb7d0","#ffd9e6","#f58fb4"][i%3],"#c2446e")};
+   branch(-5,h*.1,.12,s*.34,s*.022);branch(w+5,h*.04,Math.PI-.3,s*.4,s*.026);const all=many(Math.min(42,Math.round(w*h/12000)));return both(meadow(w,h,Math.min(40,Math.round(w/26))),(c,t)=>all.forEach((p,i)=>{const[x0,y]=fall(p,t,w,h,24,34),x=(x0+t*(8+p[2]*8))%(w+40)-20;at(c,x,y,t*(.5+p[3])+i,s*(.007+p[2]*.007),()=>{c.scale(1,.5+.4*sin(t*1.4+i));oval(c,0,0,1,.75,i%3?"#ffc4d8":"#ff9dbd")})}))},
+  easter(c,w,h){const s=Math.min(w,h);sky(c,w,h,"#10213f","#38507e","#a87a94");glow(c,w*.5,h*.9,s*.9,"#ffe0a040");ridge(c,w,h,.84,.07,"#2f5a48",.4);ridge(c,w,h,.92,.05,"#234a34",2.1);
+   const egg=(x,y,r,a,b,k)=>{at(c,x,y,k*.12,r,()=>{c.beginPath();c.moveTo(0,-1.3);c.bezierCurveTo(.75,-1.3,1,-.1,1,.2);c.bezierCurveTo(1,1.2,-1,1.2,-1,.2);c.bezierCurveTo(-1,-.1,-.75,-1.3,0,-1.3);c.fillStyle=a;c.fill();c.clip();c.strokeStyle=b;c.lineWidth=.16;if(k%2){for(const q of[-.55,0,.5]){c.beginPath();for(let i=-5;i<=5;i++)c.lineTo(i*.22,q+(i%2?.13:-.13));c.stroke()}}else for(let i=0;i<9;i++)disc(c,(i%3-1)*.55+(i>2&&i<6?.27:0),-.75+Math.floor(i/3)*.6,.14,b);oval(c,-.4,-.45,.18,.36,"#ffffff40",.3)})};
+   const by=h*.93,bx=w*.86,z=s*.13;for(const k of[-1,1]){oval(c,bx+k*z*.22,by-z*1.75,z*.15,z*.52,"#e9dfe4",k*.16);oval(c,bx+k*z*.22,by-z*1.72,z*.07,z*.38,"#f2a9bd",k*.16)}oval(c,bx,by-z*.45,z*.62,z*.6,"#e9dfe4");disc(c,bx,by-z*1.1,z*.42,"#f5edf0");for(const k of[-1,1])disc(c,bx+k*z*.16,by-z*1.16,z*.05,"#2a1c26");oval(c,bx,by-z*1.02,z*.06,z*.04,"#f08aa4");
+   egg(w*.06,h*.915,s*.05,"#f7a8c4","#fff",1);egg(w*.135,h*.93,s*.058,"#8fd0f5","#fff6c0",2);egg(w*.215,h*.94,s*.045,"#ffe08a","#e86a8a",3);egg(w*.76,h*.94,s*.045,"#c3a5f5","#fff",4);egg(w*.955,h*.93,s*.052,"#9fe0a8","#fff",5);grass(c,w,h,.985,["#3f8a4a","#4fa05a","#2f6e3c"],Math.round(w/4),.06);
+   const all=many(6);return both(meadow(w,h,Math.min(22,Math.round(w/45))),(c,t)=>all.forEach((p,i)=>{const x=w*(.5+.5*sin(t*(.09+p[0]*.06)+i*2.1)),y=h*(.3+.42*p[1])+sin(t*(.7+p[2])+i)*h*.07,open=.25+.75*Math.abs(sin(t*6+i)),k=["#ffd166","#ff9dbd","#8fd0ff"][i%3];at(c,x,y,.25*sin(t+i),s*(.02+p[3]*.01),()=>{for(const m of[-1,1]){c.save();c.scale(m*open,1);oval(c,.55,-.35,.6,.5,k,-.5);oval(c,.45,.4,.42,.36,k,.5);disc(c,.6,-.35,.18,"#fff8");c.restore()}oval(c,0,0,.09,.6,"#2a1c26")})}))},
+  summer(c,w,h){const s=Math.min(w,h),sea=h*.7,sx=w*.5,r=s*.17;sky(c,w,h,"#1a1240","#6a2560","#c04a4a","#5a2038");stars(c,w,h,40,.3);glow(c,sx,sea,s*.85,"#ffb05066");disc(c,sx,sea-r*.15,r,"#ff9d54");const g=c.createLinearGradient(0,sea,0,h);g.addColorStop(0,"#a04250");g.addColorStop(.35,"#4a2450");g.addColorStop(1,"#1a1238");c.fillStyle=g;c.fillRect(0,sea,w,h-sea);
+   const front=(c)=>{ridge(c,w,h,.97,.03,"#120a1e",.4);const palm=(x,y,z,lean)=>{const tx=x+lean*z*.5,ty=y-z;c.strokeStyle="#120a1e";c.lineCap="round";c.lineWidth=z*.055;c.beginPath();c.moveTo(x,y);c.quadraticCurveTo(x+lean*z*.05,y-z*.6,tx,ty);c.stroke();for(const a of[-2.9,-2.3,-1.6,-.9,-.25,.35,2.75]){const l=z*.48,ex=tx+cos(a)*l,ey=ty+sin(a)*l*.55+l*.32;c.fillStyle="#120a1e";c.beginPath();c.moveTo(tx,ty);c.quadraticCurveTo(tx+cos(a)*l*.55,ty+sin(a)*l*.8-l*.12,ex,ey);c.quadraticCurveTo(tx+cos(a)*l*.45,ty+sin(a)*l*.45+l*.14,tx,ty);c.fill()}};palm(w*.07,h,s*.72,.35);palm(w*.17,h*1.01,s*.46,.5);palm(w*.95,h,s*.64,-.4)};front(c);
+   // Waves of light on the water, and gulls. The palms go over them again, so nothing shines through a trunk.
+   const waves=many(46),top=document.createElement("canvas");top.width=c.canvas.width;top.height=c.canvas.height;{const q=top.getContext("2d");q.scale(c.dots,c.dots);front(q)}
+   return(c,t)=>{waves.forEach((p,i)=>{const d=p[1]**1.5,y=sea+4+d*(h-sea)*.9,near=1-Math.min(1,Math.abs(p[0]-.5)*(3.4-d*1.6)),x=w*p[0]+sin(t*.5+i)*14;c.fillStyle=near>0?`rgba(255,196,120,${(.15+.6*near)*(.55+.45*sin(t*1.6+i*2))})`:`rgba(230,150,170,${.2*(.5+.5*sin(t*1.2+i))})`;c.fillRect(x-w*(.015+d*.05),y,w*(.03+d*.1),1.2+d*2.4)});c.strokeStyle="#1a1030";c.lineCap="round";for(let i=0;i<4;i++){const x=(w*(i*.09+.1)+t*(14+i*2))%(w*1.2)-w*.1,y=h*(.13+i*.035)+sin(t*.6+i)*6,z=s*(.016+i%2*.006),f=sin(t*(3+i*.3)+i)*.7;c.lineWidth=2;c.beginPath();c.moveTo(x-z*1.6,y-z*f);c.quadraticCurveTo(x-z*.7,y-z*.7,x,y);c.quadraticCurveTo(x+z*.7,y-z*.7,x+z*1.6,y-z*f);c.stroke()}c.drawImage(top,0,0,w,h)}},
+  juneteenth(c,w,h){const s=Math.min(w,h),x=w/2,y=h*.44;sky(c,w,h,"#04102e","#0c2a66","#123a86");stars(c,w,h,60,.7);c.fillStyle="#8a1424";c.beginPath();c.moveTo(0,h*.86);c.quadraticCurveTo(x,h*.62,w,h*.86);c.lineTo(w,h);c.lineTo(0,h);c.fill();c.strokeStyle="#ff7b7b55";c.lineWidth=3;c.beginPath();c.moveTo(0,h*.86);c.quadraticCurveTo(x,h*.62,w,h*.86);c.stroke();
+   return(c,t)=>{for(let i=0;i<24;i++){const a=i/24*TAU+t*.05,far=s*(.62+.1*sin(t*1.3+i*1.7)),near=s*.44;c.strokeStyle=`rgba(255,255,255,${.16+.16*sin(t*1.3+i*1.7)})`;c.lineWidth=s*.012;c.lineCap="round";c.beginPath();c.moveTo(x+cos(a)*near,y+sin(a)*near);c.lineTo(x+cos(a)*far,y+sin(a)*far);c.stroke()}c.globalAlpha=.24+.05*sin(t*1.1);star(c,x,y,s*.42,"#ffffff");c.globalAlpha=1}},
+  fall(c,w,h){fallLand(c,w,h);return leaves(w,h)},
+  thanks(c,w,h){fallLand(c,w,h);const s=Math.min(w,h),x=w*.85,y=h*.95,z=s*.17;pumpkin(c,w*.1,h*.965,s*.075);pumpkin(c,w*.19,h*.975,s*.052);pumpkin(c,w*.03,h*.98,s*.05);
+   const bird=(c,t)=>{const sway=sin(t*1.2)*.03;for(const[n,r,q,k]of[[11,1.25,.2,["#8a2f14","#c4641c","#e0a030"]],[9,.95,.17,["#6a2a14","#e8b85a","#a8481a"]]])for(let i=0;i<n;i++){const a=-Math.PI+(i+.5)/n*Math.PI+sway*(i-n/2)*.35;at(c,x,y-z*.42,a+Math.PI/2,z,()=>{oval(c,0,-r*.62,q,r*.5,k[i%3]);oval(c,0,-r*.98,q*.55,r*.13,"#fbe3b0aa")})}oval(c,x,y-z*.42,z*.42,z*.48,"#5a3018");oval(c,x,y-z*.34,z*.28,z*.34,"#7a4424");const nod=sin(t*1.6)*z*.03;oval(c,x,y-z*.92+nod,z*.13,z*.26,"#7a4424");disc(c,x,y-z*1.12+nod,z*.17,"#8a5030");for(const k of[-1,1]){disc(c,x+k*z*.07,y-z*1.15+nod,z*.045,"#fff");disc(c,x+k*z*.07,y-z*1.15+nod,z*.022,"#1a0d08")}shape(c,"#f2b13a",[x-z*.06,y-z*1.08+nod],[x+z*.06,y-z*1.08+nod],[x,y-z*.96+nod]);oval(c,x+z*.05,y-z*.95+nod,z*.035,z*.1,"#d03a2c");c.strokeStyle="#e09a30";c.lineWidth=z*.045;for(const k of[-1,1]){c.beginPath();c.moveTo(x+k*z*.15,y);c.lineTo(x+k*z*.15,y+z*.13);c.lineTo(x+k*z*.27,y+z*.15);c.stroke()}};
+   return both(leaves(w,h,Math.round(w*h/20000)),bird)},
+  halloween(c,w,h){const s=Math.min(w,h),mx=w*.76,my=h*.24;sky(c,w,h,"#0a0416","#2c1040","#7a3414");stars(c,w,h,50,.4);glow(c,mx,my,s*.55,"#ffb35a44");moon(c,mx,my,s*.15,"#f7d796");ridge(c,w,h,.84,.08,"#1c0a26",.3);
+   const twig=(x,y,a,l,k)=>{const x2=x+cos(a)*l,y2=y+sin(a)*l;c.strokeStyle="#0b0510";c.lineCap="round";c.lineWidth=k;c.beginPath();c.moveTo(x,y);c.quadraticCurveTo((x+x2)/2+l*.12,(y+y2)/2,x2,y2);c.stroke();if(k>1.3)for(const q of[-.6,.1,.65])twig(x2,y2,a+q*(.8+R()*.4),l*(.58+R()*.12),k*.56)};twig(w*.06,h,-1.42,s*.27,s*.04);
+   const hx=w*.84,hy=h*.93,z=s*.2;c.fillStyle="#0b0510";c.fillRect(hx,hy-z*.8,z*.62,z*.85);c.fillRect(hx+z*.5,hy-z*1.15,z*.3,z*1.2);shape(c,"#0b0510",[hx-z*.08,hy-z*.78],[hx+z*.28,hy-z*1.18],[hx+z*.64,hy-z*.78]);shape(c,"#0b0510",[hx+z*.44,hy-z*1.13],[hx+z*.65,hy-z*1.65],[hx+z*.86,hy-z*1.13]);ridge(c,w,h,.945,.04,"#0b0510",1.8);
+   const windows=[[.1,-.6],[.36,-.6],[.6,-.95],[.36,-.28]],lamps=[[w*.17,h*.975,s*.085],[w*.28,h*.985,s*.055],[w*.72,h*.985,s*.06]];for(const[x,y,q]of lamps)pumpkin(c,x,y,q,true);const bats=many(9);
+   return(c,t)=>{windows.forEach(([a,b],i)=>{c.fillStyle=`rgba(255,180,70,${.55+.3*sin(t*(2+i)+i)})`;c.fillRect(hx+a*z,hy+b*z,z*.12,z*.17)});lamps.forEach(([x,y,q],i)=>{const f=.72+.16*sin(t*7+i*2)+.12*sin(t*11.3+i);c.globalAlpha=f;glow(c,x,y-q*.6,q*1.9,"#ff9a2e4d");carve(c,x,y,q,"#ffcf4a");c.globalAlpha=1});bats.forEach((p,i)=>{const v=22+p[2]*30,x=(p[0]*w*1.3+t*v)%(w*1.3)-w*.15,y=h*(.08+p[1]*.55)+sin(t*(.8+p[3])+i*2)*h*.06,q=s*(.016+p[3]*.018),f=sin(t*(7+p[2]*3)+i);at(c,i%2?x:w-x,y,.15*sin(t+i),q,()=>{c.fillStyle="#120818";oval(c,0,0,.32,.5,"#120818");for(const m of[-1,1]){shape(c,"#120818",[m*.08,-.4],[m*.3,-.8],[m*.3,-.2]);c.beginPath();c.moveTo(m*.2,-.2);c.quadraticCurveTo(m*1.1,-.9*f-.4,m*2.1,-.5*f);c.quadraticCurveTo(m*1.6,.1-.3*f,m*1.35,.45-.35*f);c.quadraticCurveTo(m*1,.05,m*.75,.45);c.quadraticCurveTo(m*.4,.15,m*.2,.4);c.fill()}})})}},
+  // The flag waves in thin upright strips, each a little higher or lower and lighter or darker than the one before.
+  flag(c,w,h){const s=Math.min(w,h),wide=Math.max(w*1.06,h*1.75),tall=wide/1.9,f=document.createElement("canvas"),q=f.getContext("2d"),W=f.width=760,H=f.height=400;for(let i=0;i<13;i++){q.fillStyle=i%2?"#c9c4c4":"#a01c30";q.fillRect(0,i*H/13,W,H/13+1)}q.fillStyle="#1c2a5c";q.fillRect(0,0,W*.4,H*7/13);for(let r=0;r<9;r++)for(let i=0;i<(r%2?5:6);i++)star(q,W*.4*((i*2+(r%2?2:1))/12),H*7/13*((r+1)/10),H*.0308,"#e8e8ee");
+   c.fillStyle="#04060e";c.fillRect(0,0,w,h);const dx=Math.max(6,Math.ceil(wide/130)),n=Math.ceil(wide/dx),x0=Math.floor((w-n*dx)/2),y0=(h-tall)/2;return(c,t)=>{for(let i=0;i<n;i++){const u=i/n,a=u*8.5-t*1.7,amp=s*.035*(.35+u),x=x0+i*dx;c.drawImage(f,u*W,0,W/n,H,x,y0+sin(a)*amp,dx,tall);c.fillStyle=`rgba(0,0,0,${.5+cos(a)*.17})`;c.fillRect(x,0,dx,h)}}}
+ }})();
+// The calendar page: one month, with its holidays next to it. It opens on this month.
+// What each service means for your privacy. The pi-calendar command shows the same words, taken from here.
+const ABOUT=/*ABOUT*/{
+ "google": {
+  "name": "Google",
+  "how": "Google gives each calendar a private address that shows its events. You copy it from Google Calendar on a computer and paste it on this Pi. You don't sign in to Google here, and this Pi never has your Google password.",
+  "parts": [
+   [
+    "What this Pi can see",
+    [
+     "Every event in that one calendar, with its title, time, place and notes. It can't change anything."
+    ]
+   ],
+   [
+    "The risks",
+    [
+     "Anyone who gets the address can read that calendar without a password, until you reset it.",
+     "The address is saved on this Pi, where only Command Center can read it. Someone who takes the SD card could still copy it.",
+     "Anyone who can see this screen, or who has Command Center's password, can read your events."
+    ]
+   ],
+   [
+    "To undo it",
+    [
+     "Tap Remove here. Then open that calendar's settings in Google Calendar and reset its secret address, so the old one stops working."
+    ]
+   ]
+  ],
+  "steps": [
+   "On a computer, open Google Calendar, then Settings, and pick the calendar on the left.",
+   "Under Integrate calendar, copy the secret address in iCal format."
+  ],
+  "type": "pi-calendar google",
+  "steps2": "Connect to this Pi with SSH, type the command below, and paste the address.",
+  "after": "Now reset the secret address in that calendar's settings in Google Calendar, so the old one stops working."
+ },
+ "icloud": {
+  "name": "iCloud",
+  "how": "Apple lets you make a separate password for one app, called an app-specific password. You make it at account.apple.com and type it here with your Apple Account's email. This Pi never has your main Apple password.",
+  "parts": [
+   [
+    "What this Pi can see",
+    [
+     "Every calendar in your iCloud account, with each event's title, time, place and notes. Command Center only reads them, and you choose which ones to show."
+    ]
+   ],
+   [
+    "The risks",
+    [
+     "Apple doesn't limit this password to calendars, or to reading. Someone who copied it might also get into your iCloud Mail and contacts, or change your calendars.",
+     "Your email and this password are saved on this Pi, where only Command Center can read them. Someone who takes the SD card could still copy them.",
+     "Anyone who can see this screen, or who has Command Center's password, can read your events."
+    ]
+   ],
+   [
+    "To undo it",
+    [
+     "Tap Remove here. Then revoke the password at account.apple.com, under Sign-In and Security. It also stops working when you change your main Apple password."
+    ]
+   ]
+  ],
+  "steps": [
+   "On your phone or computer, open account.apple.com, then Sign-In and Security, then App-Specific Passwords, and make one."
+  ],
+  "type": "pi-calendar icloud",
+  "steps2": "On this Pi's own screen, add iCloud here and type it in. Without a screen, connect with SSH and type the command below.",
+  "after": "Now revoke the password at account.apple.com, under Sign-In and Security."
+ }
+}/*ABOUT*/;
+let month=null,paged="",picked=null,own=null,ownAt=null,mine=[],mineKey="";
+// Events from your own calendars, once you add some. They stay on the Pi, and this asks for them only when they changed.
+const HUES=["#4ea1ff","#ff8a4c","#5fcf80","#d98cff","#ffd24c","#ff7d9c"],hueOf=id=>HUES[Math.max(0,S.calendars.list.findIndex(c=>c.id==id))%HUES.length],tint=(tag,id,cls)=>{const e=el(tag,{className:cls||""});e.style.setProperty("--c",hueOf(id));return e};
+async function fetchMine(){const key=S.calendars?.key||"";if(key==mineKey)return;mineKey=key;try{mine=key?(await (await fetch("/events")).json()).events:[]}catch{mineKey=""}paged="";if(S&&!$("view-calendar").hidden)calendar()}
+const eventsOn=d=>{const k=dayStamp(d);return mine.filter(e=>e.from.slice(0,10)<=k&&e.to.slice(0,10)>=k)},dayStamp=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+// Your calendars: what is added, and what each service means for your privacy before you can add it.
+function ownPage(){const c=S.calendars,b=(t,f,go)=>el("button",{className:"btn"+(go?" go":""),textContent:t,onclick:f}),to=x=>()=>{own=x;paged="";calendar()},top=(t,back)=>el("div",{className:"cal-top"},el("h2",{textContent:t}),b("Back",to(back))),box=(...k)=>[el("div",{className:"tile own"},...k)],p=t=>el("p",{textContent:t}),hot=t=>el("p",{className:"hot",textContent:t}),[page,who]=own.split(":"),info=ABOUT[who];
+ if(page=="risk")return box(top("Before you add "+info.name,"list"),p(info.how),...info.parts.flatMap(([h,lines])=>[el("h3",{textContent:h}),el("ul",{},...lines.map(x=>el("li",{textContent:x})))]),el("div",{className:"acts"},b("I Understand, Continue",who=="icloud"&&kiosk?icloudIn:to("how:"+who),true),b("Not Now",to("list"))));
+ if(page=="how")return box(top("Add "+info.name,"list"),...[...info.steps,info.steps2].map((x,i)=>p(i+1+". "+x)),el("code",{style:"font-size:24px;font-weight:700",textContent:info.type}));
+ return box(top("Your calendars",null),...(c.busy?[p(c.busy+"...")]:[]),...(c.note?[hot(c.note)]:[]),...(c.list.length?[]:[p("US holidays are always shown. Adding your own calendars is optional, and nothing connects until you do.")]),
+  ...Object.entries(c.services).flatMap(([id,s])=>[el("div",{className:"row"},el("h3",{textContent:ABOUT[id].name}),...(s.on?[sureButton(id,"calendar-remove","Remove","Tap Again To Remove",0,{service:id})]:[]),...(!s.on||id=="google"?[b(s.on?"Add Another":"Add "+ABOUT[id].name,to("risk:"+id))]:[])),...(s.problem?[hot(s.problem)]:[]),
+   ...c.list.filter(x=>x.service==id).map(x=>{const on=b(x.on?"Shown":"Hidden",()=>call("calendar-show",{id:x.id,on:!x.on}));on.setAttribute("aria-label",x.name+": "+on.textContent);on.setAttribute("aria-pressed",x.on);return el("div",{className:"row"},el("span",{},tint("span",x.id,"hue"),x.name),on)})]))}
+function icloudIn(){openBoard({title:"Email for your Apple Account",yes:"Next",ok:v=>/^[^\s@]+@[^\s@]+$/.test(v),done:async email=>{openBoard({title:"App-specific password for "+email,secret:true,yes:"Add",ok:v=>/^[a-z]{16}$/.test(v.replace(/-/g,"")),done:async v=>{const good=await call("calendar-icloud",{email,password:v,understood:true});if(good){own="list";paged=""}return good}});return true}})}
+function calendar(){const now=today(),y=(month||now).getFullYear(),m=(month||now).getMonth(),key=[dayKey(now),y,m,picked&&dayKey(picked),own,S.settings.clock,Date.now()<armed.until&&armed.key,JSON.stringify(S.calendars)].join("|")+mineKey;fetchMine();if(key==paged&&$("calendar").children.length)return;paged=key;if(own){const at=$("calendar").querySelector(".own")?.scrollTop;$("calendar").replaceChildren(...ownPage());if(at&&own==ownAt)$("calendar").querySelector(".own").scrollTop=at;ownAt=own;return}
+ const turn=by=>()=>{const d=midday(y,m+by,1);picked=null;month=d.getFullYear()==now.getFullYear()&&d.getMonth()==now.getMonth()?null:d;calendar()},button=(t,label,f)=>{const b=el("button",{className:"btn",textContent:t,onclick:f});b.setAttribute("aria-label",label);return b},days=holidays(y).filter(([d])=>d.getMonth()==m),start=midday(y,m,1).getDay(),count=midday(y,m+1,0).getDate(),say=(d,o)=>d.toLocaleDateString("en-US",o);
+ const cells=Array.from({length:Math.ceil((start+count)/7)*7},(_,i)=>{const n=i-start+1;if(n<1||n>count)return el("span");const d=midday(y,m,n),names=days.filter(([x])=>x.getDate()==n).map(x=>x[1]),its=eventsOn(d),e=el(S.calendars?.list.length?"button":"span",{className:(names.length?"feast":"")+(dayKey(d)==dayKey(now)?" today":"")},el("b",{textContent:n}));if(S.calendars?.list.length){e.className+=" plain"+(picked&&dayKey(d)==dayKey(picked)?" picked":"");e.onclick=()=>{picked=picked&&dayKey(d)==dayKey(picked)?null:d;calendar()};e.setAttribute("aria-label",say(d,{month:"long",day:"numeric"})+(its.length?", "+its.length+(its.length==1?" event":" events"):""));if(its.length)e.append(el("i",{},...[...new Set(its.map(x=>x.cal))].slice(0,3).map(x=>tint("u",x))))}if(names.length)e.title=names.join(", ");if(dayKey(d)==dayKey(now))e.setAttribute("aria-current","date");return e});
+ const next=[...holidays(now.getFullYear()),...holidays(now.getFullYear()+1)].find(([d])=>dayKey(d)>dayKey(now)),away=Math.round((next[0]-midday(now.getFullYear(),now.getMonth(),now.getDate()))/864e5),soon=away==1?"Tomorrow":"In "+away+" days";
+ $("calendar").replaceChildren(el("div",{className:"tile cal"},el("div",{className:"cal-top"},el("h2",{textContent:say(midday(y,m,1),{month:"long",year:"numeric"})}),...(month?[button("Today","Go to this month",()=>{month=null;calendar()})]:[]),button("\u2039","Month before",turn(-1)),button("\u203a","Next month",turn(1))),el("div",{className:"cal-names"},...["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].map(t=>el("span",{textContent:t}))),el("div",{className:"cal-days"},...cells)),
+  S.calendars?.list.length?agenda(y,m,now,days,say):el("div",{className:"tile feasts"},el("b",{textContent:days.length?"US holidays":"No US holidays this month"}),el("div",{className:"list"},...days.map(([d,name,federal])=>el("div",{className:dayKey(d)==dayKey(now)?"is-now":""},el("span",{className:"when",textContent:say(d,{weekday:"short"})+" "+d.getDate()}),el("span",{},name,...(federal?[el("span",{className:"stat",textContent:"Federal holiday"})]:[])))),...(month?[]:[el("p",{className:"stat",textContent:"Next: "+next[1]+". "+soon})])),...ownButton("Add Your Calendars")))}
+const ownButton=t=>S.calendars?[el("button",{className:"btn",textContent:t,onclick:()=>{own="list";calendar()}})]:[];
+const SPAN={month:"long",day:"numeric",year:"numeric"},fromStamp=t=>{const[y,m,d]=t.split("-");return midday(+y,m-1,+d)};
+// What is on: the day you tapped, or the days that have something, from today on in this month.
+function agenda(y,m,now,days,say){const first=picked||(month?midday(y,m,1):now),last=picked||(month?midday(y,m+1,0):plus(now,30)),rows=[];for(let d=first;dayStamp(d)<=dayStamp(last);d=plus(d,1)){const its=[...days.filter(([x])=>dayKey(x)==dayKey(d)).map(([,name])=>({title:name,holiday:true})),...eventsOn(d)];its.forEach((e,i)=>rows.push(el("div",{className:dayKey(d)==dayKey(now)?"is-now":""},el("span",{className:"when",textContent:i||picked?"":say(d,{weekday:"short"})+" "+d.getDate()}),el("span",{},...(e.holiday?[]:[tint("span",e.cal,"hue")]),e.title,el("span",{className:"stat",textContent:e.holiday?"US holiday":e.all?"All day":e.from.slice(0,10)<dayStamp(d)?"Until "+hours(e.to.slice(11)):hours(e.from.slice(11))+(e.place?", "+e.place:"")})))))}
+ if(picked)rows.forEach(x=>x.firstChild.remove());return el("div",{className:"tile feasts"},el("b",{textContent:picked?say(picked,{weekday:"long",month:"long",day:"numeric"}):month?"This month":"Coming up"}),el("div",{className:"list"},...(rows.length?rows.slice(0,40):[el("p",{className:"stat",textContent:"Nothing planned"})]),...((dayStamp(first)<S.calendars.first||dayStamp(last)>=S.calendars.last)?[el("p",{className:"stat",textContent:"Your own events show from "+say(fromStamp(S.calendars.first),SPAN)+" to "+say(fromStamp(S.calendars.last),SPAN)+"."})]:[])),...ownButton("Your Calendars"))}
+{let at=null;const box=$("calendar");box.addEventListener("touchstart",e=>{at=e.touches.length==1?[e.touches[0].clientX,e.touches[0].clientY]:null},{passive:true});box.addEventListener("touchend",e=>{if(!at)return;const x=e.changedTouches[0].clientX-at[0],y=e.changedTouches[0].clientY-at[1];at=null;if(Math.abs(x)>70&&Math.abs(x)>2*Math.abs(y))box.querySelector(`[aria-label="${x<0?"Next month":"Month before"}"]`).click()},{passive:true})}
 // The clock screen. It writes only when something on it changed, and the page under it rests meanwhile.
 let faced="";
-function rest(){if(!S.settings.standby&&!shownNow)return wake();const now=new Date(),clock=offline?String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0"):S.time,w=S.weather,r=w.place&&w.reading,u=myUnit(),d=r?.days?.[0],bad=troubles(),most=bad.length>3?2:3,key=JSON.stringify([clock,S.date,S.settings.clock,u,w,bad]);if(key==faced)return;faced=key;
- $("rest-date").textContent=S.date;$("rest-time").textContent=hours(clock).replace(/ [AP]M$/,"");$("rest").classList.toggle("busy",!!bad.length);
+function rest(){if(!S.settings.standby&&!shownNow)return wake();const now=new Date(),clock=offline?String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0"):S.time,w=S.weather,r=w.place&&w.reading,u=myUnit(),d=r?.days?.[0],bad=troubles(),most=bad.length>3?2:3,key=JSON.stringify([clock,S.date,S.settings.clock,u,w,bad,S.settings.scene,dayKey(today())]);scenery();if(key==faced)return;faced=key;
+ $("rest-date").textContent=S.date;$("rest-day").textContent=holidaysOn(today()).join(", ");$("rest-time").textContent=hours(clock).replace(/ [AP]M$/,"");$("rest").classList.toggle("busy",!!bad.length);
  $("rest-sky").replaceChildren(...(r?[skyIcon(r.sky),el("span",{textContent:mild(r.temp,u)+u}),el("span",{className:"stat",textContent:w.problem?"Read at "+hours(w.at):d?"High "+mild(d.high,u)+", low "+mild(d.low,u):r.sky})]:[]));
  $("rest-bad").replaceChildren(...bad.slice(0,most).map(([n,x])=>el("span",{className:"n"+n,textContent:x})),...(bad.length>most?[el("span",{className:"stat",textContent:"And "+(bad.length-most)+" more"})]:[]))}
+// The scene behind the clock: one canvas for what stands still, and one for what moves, 15 times a second.
+let stage={key:"",timer:0};
+function scenery(){const mode=S.settings.scene||"plain",name=resting&&mode!="plain"?sceneOf(today()):"",still=mode!="moving"||document.hidden||matchMedia("(prefers-reduced-motion:reduce)").matches,look=[name,innerWidth,innerHeight].join(),key=look+still;if(key==stage.key)return;clearInterval(stage.timer);stage.key=key;
+ const back=$("rest-back"),move=$("rest-move");$("rest").classList.toggle("scenic",!!name);back.hidden=move.hidden=!name;if(!name){back.width=move.width=1;stage.look="";stage.draw=null;return}
+ if(look!=stage.look){const w=innerWidth,h=innerHeight,dots=Math.min(devicePixelRatio||1,2,1920/w),open=e=>{e.width=Math.round(w*dots);e.height=Math.round(h*dots);const c=e.getContext("2d");c.scale(dots,dots);c.dots=dots;return c},c=open(move),f=SCENES[name](open(back),w,h);stage.look=look;stage.draw=()=>{c.clearRect(0,0,w,h);f(c,performance.now()/1000+20)}}
+ stage.draw();if(!still)stage.timer=setInterval(stage.draw,66)}
+addEventListener("resize",()=>{if(resting)scenery()});document.addEventListener("visibilitychange",()=>{if(resting)scenery()});
 let shownNow=false,slept=0;  // shownNow: opened with its button, so it shows even while the setting is off
 function startRest(){shownNow=true;beginRest()}
 function beginRest(){resting=true;$("rest").hidden=false;draw()}
@@ -4203,8 +4751,9 @@ def main():
     load(INTERNET_SAVE, internet)
     load(THERMOSTAT_SAVE, thermostat)
     load(ARLO_SAVE, arlo)
+    load(CALENDARS_SAVE, calendars)
     resume_all()
-    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo): threading.Thread(target=once_online(job), daemon=True).start()
+    for job in (watch_ecoflow, watch_internet, watch_newest, watch_starlink, watch_weather, watch_thermostat, watch_arlo, watch_calendars): threading.Thread(target=once_online(job), daemon=True).start()
     for job in (watch_history, restore_brightness): threading.Thread(target=job, daemon=True).start()
     for pi in config["pis"]: threading.Thread(target=watch, args=(pi,), daemon=True).start()
     unlock = Handler.unlock
@@ -4213,7 +4762,7 @@ def main():
         print("Start-up: the page opens", flush=True)  # pi-boot times shows when
     Handler.unlock = noted
     print("Start-up: Command center runs", flush=True)
-    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep, "boot": set_boot, "desktop": open_desktop}, only_here=("desktop", "ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget"))
+    try: serve(PAGE, state, {"history-erase": erase_history, "add-pi": add_pi, "edit-pi": edit_pi, "thermostat": set_thermostat, "thermostat-pick": pick_thermostat, "thermostat-dismiss": dismiss_message, "thermostat-login": login_thermostat, "thermostat-code": code_thermostat, "thermostat-logout": logout_thermostat, "arlo-login": login_arlo, "arlo-code": code_arlo, "arlo-resend": resend_arlo, "arlo-logout": logout_arlo, "arlo-picture": take_picture, "arlo-live": live_camera, "move-camera": move_camera, "show-camera": show_camera, "wifi-scan": scan_wifi, "wifi-join": join_wifi, "wifi-forget": forget_wifi, "remove-pi": remove_pi, "move-pi": move_pi, "move-tab": move_tab, "name-tab": name_tab, "set": set_value, "update": update_pi, "reboot": reboot_pi, "update-app": update_app, "update-center": update_center, "update-all": update_all, "ecoflow": set_ecoflow, "remove-ecoflow": remove_ecoflow, "brightness": set_brightness, "setting": set_setting, "zip": set_zip, "sleep": set_sleep, "boot": set_boot, "desktop": open_desktop, "calendar-google": add_google, "calendar-icloud": add_icloud, "calendar-remove": remove_calendars, "calendar-show": show_calendar}, only_here=("desktop", "ecoflow", "brightness", "sleep", "thermostat-login", "thermostat-code", "thermostat-logout", "arlo-login", "arlo-code", "arlo-resend", "arlo-logout", "wifi-scan", "wifi-join", "wifi-forget", "calendar-google", "calendar-icloud"))
     finally: history_close()
 
 if __name__ == "__main__": main()
@@ -4223,7 +4772,7 @@ sed -i '/network-online.target/d' "/etc/systemd/system/pi-$id.service"
 systemctl daemon-reload
 remember_version
 
-# The pass for this Pi's own screen, pi-ecoflow, pi-ecobee and pi-arlo. Only your account can read it.
+# The pass for this Pi's own screen, pi-ecoflow, pi-ecobee, pi-arlo and pi-calendar. Only your account can read it.
 as_owner mkdir -p "$home/.config/pi-library"
 as_owner chmod 700 "$home/.config/pi-library"
 # shellcheck disable=SC2016  # the inner bash fills it in
@@ -4375,7 +4924,131 @@ def main():
 try: main()
 except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. You are not signed in.")
 PROGRAM
-chmod 755 "$keys" "$ecobee" "$arlo"
+cat > "$calendar" <<'PROGRAM'
+#!/usr/bin/env python3
+# Adds a Google or iCloud calendar to Command center on this Pi, after explaining what that means.
+# To remove them again:  pi-calendar google --remove   or   pi-calendar icloud --remove
+import getpass, json, os, sys, textwrap, time, urllib.error, urllib.request
+
+ABOUT = json.loads(r"""{
+ "google": {
+  "name": "Google",
+  "how": "Google gives each calendar a private address that shows its events. You copy it from Google Calendar on a computer and paste it on this Pi. You don't sign in to Google here, and this Pi never has your Google password.",
+  "parts": [
+   [
+    "What this Pi can see",
+    [
+     "Every event in that one calendar, with its title, time, place and notes. It can't change anything."
+    ]
+   ],
+   [
+    "The risks",
+    [
+     "Anyone who gets the address can read that calendar without a password, until you reset it.",
+     "The address is saved on this Pi, where only Command Center can read it. Someone who takes the SD card could still copy it.",
+     "Anyone who can see this screen, or who has Command Center's password, can read your events."
+    ]
+   ],
+   [
+    "To undo it",
+    [
+     "Tap Remove here. Then open that calendar's settings in Google Calendar and reset its secret address, so the old one stops working."
+    ]
+   ]
+  ],
+  "steps": [
+   "On a computer, open Google Calendar, then Settings, and pick the calendar on the left.",
+   "Under Integrate calendar, copy the secret address in iCal format."
+  ],
+  "type": "pi-calendar google",
+  "steps2": "Connect to this Pi with SSH, type the command below, and paste the address.",
+  "after": "Now reset the secret address in that calendar's settings in Google Calendar, so the old one stops working."
+ },
+ "icloud": {
+  "name": "iCloud",
+  "how": "Apple lets you make a separate password for one app, called an app-specific password. You make it at account.apple.com and type it here with your Apple Account's email. This Pi never has your main Apple password.",
+  "parts": [
+   [
+    "What this Pi can see",
+    [
+     "Every calendar in your iCloud account, with each event's title, time, place and notes. Command Center only reads them, and you choose which ones to show."
+    ]
+   ],
+   [
+    "The risks",
+    [
+     "Apple doesn't limit this password to calendars, or to reading. Someone who copied it might also get into your iCloud Mail and contacts, or change your calendars.",
+     "Your email and this password are saved on this Pi, where only Command Center can read them. Someone who takes the SD card could still copy them.",
+     "Anyone who can see this screen, or who has Command Center's password, can read your events."
+    ]
+   ],
+   [
+    "To undo it",
+    [
+     "Tap Remove here. Then revoke the password at account.apple.com, under Sign-In and Security. It also stops working when you change your main Apple password."
+    ]
+   ]
+  ],
+  "steps": [
+   "On your phone or computer, open account.apple.com, then Sign-In and Security, then App-Specific Passwords, and make one."
+  ],
+  "type": "pi-calendar icloud",
+  "steps2": "On this Pi's own screen, add iCloud here and type it in. Without a screen, connect with SSH and type the command below.",
+  "after": "Now revoke the password at account.apple.com, under Sign-In and Security."
+ }
+}""")
+try:
+    with open(os.path.expanduser("~/.config/pi-library/screen-token")) as f: token = f.read().strip()
+except OSError: sys.exit("Run this from the account that installed Command center, without sudo.")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    request = urllib.request.Request("http://localhost:8081/" + path, None if body is None else json.dumps(body).encode(), {"Cookie": "screen=" + token, "X-Panel": "1"})
+    try:
+        with opener.open(request, timeout=60) as answer: return json.load(answer)["calendars"]
+    except urllib.error.HTTPError as error:
+        try: why = json.load(error)["error"]
+        except (ValueError, KeyError): why = f"Command center answered with error {error.code}. Install it again from the menu."
+        sys.exit(why)
+    except (OSError, ValueError, KeyError): sys.exit("Command center is not answering on this Pi.")
+
+def say(words, first="", rest=""): print(textwrap.fill(words, 78, initial_indent=first, subsequent_indent=rest))
+
+def main():
+    who, *more = sys.argv[1:] or [""]
+    if who not in ABOUT or more not in ([], ["--remove"]): sys.exit("Type pi-calendar google or pi-calendar icloud. Add --remove to remove it again.")
+    about = ABOUT[who]
+    if more:
+        ask("calendar-remove", {"service": who})
+        return say(f"Removed. This Pi no longer has your {about['name']} calendars. {about['after']}")
+    now = ask("state")
+    if now["busy"]: sys.exit("Command center is adding a calendar already. Try again in a minute.")
+    if who == "icloud" and now["services"][who]["on"]: sys.exit("An iCloud account is already here. To remove it, type:  pi-calendar icloud --remove")
+    print(f"Before you add {about['name']}\n"); say(about["how"])
+    for title, lines in about["parts"]:
+        print("\n" + title)
+        for line in lines: say(line, "  - ", "    ")
+    if input("\nType yes if you understand and want to continue: ").strip().lower() != "yes": sys.exit("Stopped. Nothing was added.")
+    print()
+    for line in about["steps"]: say(line, "  - ", "    ")
+    print("\nNothing shows while you type or paste.")
+    if who == "google": body = {"address": getpass.getpass("Secret address in iCal format: ").strip()}
+    else: body = {"email": input("Email for your Apple Account: ").strip(), "password": getpass.getpass("App-specific password: ")}
+    before = {c["id"] for c in now["list"]}
+    print("Checking...")
+    now = ask("calendar-" + who, {**body, "understood": True})
+    ends = time.monotonic() + 400
+    while now["busy"] and time.monotonic() < ends: time.sleep(1); now = ask("state")
+    if now["busy"]: sys.exit("This is taking too long. Look at the calendar in a few minutes.")
+    added = [c["name"] for c in now["list"] if c["id"] not in before]
+    if not added: sys.exit((now["note"] or "Nothing was added") + ".")
+    say(f"Added: {', '.join(added)}. Tap the date on Command Center to see your events.")
+    print(f"To remove it later, type:  pi-calendar {who} --remove")
+
+try: main()
+except (EOFError, KeyboardInterrupt): sys.exit("\nStopped. Nothing was added.")
+PROGRAM
+chmod 755 "$keys" "$ecobee" "$arlo" "$calendar"
 
 screen=no
 if command -v labwc >/dev/null; then
@@ -4455,5 +5128,5 @@ if [ "$screen" = yes ]; then
 else
   printf '\nThis Pi has no desktop that can show it full screen, so use it from a web browser.\n'
 fi
-printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\nTo add an ecobee thermostat, type:         pi-ecobee\nTo add Arlo cameras, type:                pi-arlo\n'
+printf '\nTo add an EcoFlow Delta 3 Max Plus, type:  pi-ecoflow\nTo add an ecobee thermostat, type:         pi-ecobee\nTo add Arlo cameras, type:                pi-arlo\nTo add your own calendars, type:         pi-calendar google   or   pi-calendar icloud\n'
 # End of command-center
