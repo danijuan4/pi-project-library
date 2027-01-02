@@ -44,7 +44,7 @@
  {
   "id": "command-center",
   "name": "Command center",
-  "version": "2.1",
+  "version": "2.2",
   "group": "Pins and sensors",
   "what": "A touch screen dashboard for all your Pis, which also works on a phone or an iPad. Home shows one large card that you choose, and a strip for the last 24 hours: drag it, and every card shows what it read then. Every page is one tap away: your Pis, with switches, fan speeds and buttons to update or reboot them; power from an EcoFlow Delta 3 Max Plus; an ecobee thermostat; Arlo cameras; and your network, with Starlink and an internet speed test that uses Cloudflare after you agree. It keeps every reading for 30 days, and a tap on a reading opens its chart. There are 14 looks, the weather, a calendar with US holidays and your own Google and iCloud calendars, and a clock screen for when nobody uses it. Settings has Wi-Fi networks, brightness and more. The Pi can also start straight into it, without the desktop. The look from before version 2 is still there, under Settings, About.",
   "need": "A Pi with a touch screen and the desktop, and the Control panel project on each Pi you want to see",

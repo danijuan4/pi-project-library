@@ -1035,7 +1035,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "2.1"  # goes up with every release of this project
+VERSION = "2.2"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -4139,7 +4139,7 @@ table.days-by{width:100%;border-collapse:collapse;font-size:16px;font-variant-nu
 /* Typing without a keyboard */
 .over{--h:var(--h0);position:fixed;inset:0;z-index:8;background:#000a;display:grid;place-items:center}.pop{background:color-mix(in srgb,var(--g) 88%,#fff);border-radius:1.3rem;padding:1rem}.pop p{line-height:1.25}#pad .pop{width:min(21rem,94vw);display:grid;gap:min(.6rem,2vh)}#pad output{font-size:min(2rem,8vh);font-weight:700;letter-spacing:.2em;text-align:center;line-height:1}#pad .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:.4rem}#pad .btn{min-height:clamp(2.4rem,11.5vh,3.4rem);font-size:1.2rem;padding:0}#pad .acts .btn{flex:1}
 #board{background:var(--g);place-items:end center}#board>div{width:100%;height:100%;padding:min(.8rem,1.6vh) .5rem;display:flex;flex-direction:column;gap:min(.5rem,1.4vh)}#board p{margin:0 .3rem}.btop{display:flex;gap:.5rem}#board output{flex:1;background:var(--f);border-radius:.7rem;padding:0 .8rem;display:flex;align-items:center;overflow:hidden;white-space:pre;font-size:1.35rem;font-weight:700}#board output::after{content:"";width:2px;height:1.2em;background:var(--i);margin-left:2px}#board .keys{flex:1;display:grid;grid-auto-rows:minmax(0,1fr);gap:min(.4rem,1.2vh);max-height:27rem}#board .keys>div{display:flex;gap:min(.4rem,.8vw);justify-content:center}#board .keys .btn{flex:1 1 0;max-width:10%;min-width:0;min-height:0;padding:0;font-size:1.3rem}#board .keys .w{max-width:none;flex-grow:1.6;font-size:1rem}#board .keys .s{max-width:none;flex-grow:5}
-#sheet form{width:min(40rem,96vw);display:grid;grid-template-columns:1fr 1fr;gap:min(.75rem,2vh) .9rem}#sheet :is(h2,p,.acts){grid-column:1/-1}#sheet label{display:grid;gap:.25rem;font-size:.9rem}#sheet input{font:inherit;font-size:1rem;min-height:2.75rem;border-radius:.7rem;border:0;background:var(--f);color:var(--i);padding:0 .8rem}#sheet .acts .btn{flex:1}
+#sheet form{width:min(40rem,96vw);display:grid;grid-template-columns:1fr 1fr;gap:min(.75rem,2vh) .9rem}#sheet :is(h2,p,.acts){grid-column:1/-1}#sheet label{display:grid;gap:.25rem;font-size:.9rem}#sheet label:last-of-type,.tall #sheet label{grid-column:1/-1}#sheet input{min-width:0;width:100%}#sheet input{font:inherit;font-size:1rem;min-height:2.75rem;border-radius:.7rem;border:0;background:var(--f);color:var(--i);padding:0 .8rem}#sheet .acts{flex-wrap:nowrap}#sheet .acts .btn{flex:1 1 auto;padding:0 .6rem;white-space:nowrap}
 #shade{position:fixed;inset:0;z-index:10;background:#000;opacity:0;pointer-events:none}#asleep{position:fixed;inset:0;z-index:11}
 /* The clock screen */
 #rest{position:fixed;inset:0;z-index:9;background:#000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:min(2.6vh,3.4vw);padding:3vh 4vw;text-align:center;overflow:hidden;cursor:pointer}#rest canvas{position:absolute;inset:0;width:100%;height:100%}#rest>div{position:relative}#rest>div:empty{display:none}
