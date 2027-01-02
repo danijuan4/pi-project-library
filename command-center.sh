@@ -1035,7 +1035,7 @@ def library_projects():
 
 RUN = "/run"
 REBOOT_SOCKET = "/run/pi-library-reboot.sock"
-VERSION = "1.41"  # goes up with every release of this project
+VERSION = "1.42"  # goes up with every release of this project
 UPDATE_SOCKET, UPDATE_DIR = "/run/pi-library-update.sock", "/run/pi-library-update"
 update_asked = -1e9
 
@@ -3832,6 +3832,17 @@ def all_state():
         at = time.strftime("%H:%M", time.localtime(saved["at"]))
     return {"busy": everyone["busy"], "say": everyone["say"], "at": at, "rows": [{k: row[k] for k in ("id", "name", "state", "text")} for row in everyone["rows"]]}
 
+beta_seen = {"at": -1e9, "up": False}
+def beta_up():
+    """Whether the beta next to this one answers, so that the screen only offers it when it would open."""
+    if time.monotonic() - beta_seen["at"] > 5:
+        up = os.path.exists("/opt/pi-library/command-center-beta.py")
+        if up:
+            try: socket.create_connection(("127.0.0.1", 8082), .5).close()
+            except OSError: up = False
+        beta_seen.update(at=time.monotonic(), up=up)
+    return beta_seen["up"]
+
 def state():
     own = system()
     remember(0, own)
@@ -3841,7 +3852,8 @@ def state():
         # It goes quiet for a moment when the new version starts.
         if not now["state"] and time.monotonic() - updating.get(p["id"], -1e9) < 180: return {"state": None, "error": "Updating Control panel. This takes a minute or two."}
         return now if not now["state"] else {**now, "state": {**now["state"], "system": with_last_update(p["id"], now["state"]["system"])}}
-    with lock: return {"settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "boot": boot_state(), "calendars": calendars_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
+    beta = beta_up()
+    with lock: return {"beta": beta, "settings": {name: setting(name) for name in SETTINGS}, "tabs": tab_order(), "names": dict(config.get("names", {})), "screen": screen_state(), "newest": dict(newest), "all": all_state(), "ecoflow": ecoflow_state(), "internet": internet_state(), "starlink": starlink_state(), "weather": weather_state(), "wifi": wifi_state(), "thermostat": thermostat_state(), "arlo": arlo_state(), "boot": boot_state(), "calendars": calendars_state(), "system": with_last_update(0, own), "time": time.strftime("%H:%M"), "date": time.strftime("%A, %B ") + str(time.localtime().tm_mday),
         "pis": [{"id": p["id"], "name": p["name"], "address": p["address"], "encrypted": bool(p.get("key")), **shown(p)} for p in config["pis"]]}
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#a80f38"><title>Command center</title><style>
@@ -4102,7 +4114,7 @@ function options(u){const set=(name,value)=>()=>call("setting",{name,value}),opt
  const pick=(name,words,now,...choices)=>opt(words,...choices.map(([value,t])=>{const b=named(el("button",{className:"btn",textContent:t,onclick:set(name,value)}),words+": "+t);b.setAttribute("aria-pressed",value===now);return b}),"seg");
  const item=(k,t,now,id="go-"+k)=>el("button",{className:"btn item",id,onclick:()=>openArea(k,[...trail,area])},icon(k),el("b",{textContent:t}),el("span",{className:"stat",textContent:now}),el("i",{textContent:"\u203a"}));
  const nameButton=t=>named(el("button",{className:"btn",textContent:"Rename",onclick:()=>rename(t)}),"Rename "+nameOf(t,widgets));
- {const all=topics();$("area-menu").replaceChildren(...TOPICS.flatMap(([g,t])=>[el("h2",{className:"part",textContent:t}),el("div",{className:"menu"},...all.filter(x=>x[3]==g).map(([k,t,now])=>item(k,t,now())))]))}
+ {const all=topics();$("area-menu").replaceChildren(...TOPICS.flatMap(([g,t])=>[el("h2",{className:"part",textContent:t}),el("div",{className:"menu"},...all.filter(x=>x[3]==g).map(([k,t,now])=>item(k,t,now())),...(g=="own"&&kiosk&&S.beta?[el("button",{className:"btn item",id:"go-beta",onclick(){location.href="http://localhost:8082/"}},icon("main"),el("b",{textContent:"Try The Beta"}),el("span",{className:"stat",textContent:"Opens here"}),el("i",{textContent:"\u203a"}))]:[]))]))}
  for(const e of[...$("opts").children])if(e!=$("dim"))e.remove();  // the slider may be under a finger, so it stays
  if(kiosk){$("opts").append(pick("idle","Dim after (min)",S.settings.idle,[0,"Off"],[5,"5"],[15,"15"],[30,"30"]));$("area-wifi").replaceChildren(...wireless(opt))}
  const PAGE={
@@ -4508,7 +4520,7 @@ function cards(){const list=S.tabs.filter(shows),box=$("cards");if([...box.child
   const lines=S.settings.trends!==false&&LINES[v]&&trend(LINES[v]().filter(known));b.innerHTML=lines||"";b.append(el("span",{},el("span",{className:"name"},icon(v),S.names?.[v]||c.name||NAMES[v]),el("span",{className:"main"+(c.long?" long":"")+(c.lv==null?"":" lv lv"+c.lv),textContent:c.main}),...(c.bar==null?[]:[el("span",{className:"bar lv"+c.lv},el("i",{style:"width:"+Math.max(2,Math.min(100,c.bar))+"%"}))]),
    el("span",{className:"lines"},...c.lines.filter(l=>l[0]).map(([x,cls,less,c])=>Array.isArray(x)?el("span",{className:"pair "+(less||"")},el("span",{textContent:x[0],...(c?{className:"mine",style:"--c:"+c}:{})}),el("span",{className:cls,textContent:x[1]})):el("span",{className:(cls||"stat")+" "+(less||""),textContent:x})))));if(v=="pis")between(b)}}
 onhashchange=view;view();let again=null;try{again=JSON.parse(sessionStorage.area);sessionStorage.removeItem("area")}catch{}openArea(...(again?.[0]||["menu"]));if(again)tab=again[1];
-function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("now").textContent=hours(S.time);$("now").setAttribute("aria-label",hours(S.time)+". Clock settings");title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();if(!$("view-calendar").hidden)calendar();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.boot,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
+function draw(){if(S.locked)return location.reload();if(S.version!=(window.V??=S.version))return location.reload();$("host").textContent=S.system.host||"";$("now").textContent=hours(S.time);$("now").setAttribute("aria-label",hours(S.time)+". Clock settings");title();dimmer();paint();if(reopen())return;if(resting)return rest();sayWeather();if(!$("view-calendar").hidden)calendar();const key=JSON.stringify([S.newest,S.all,S.pis,S.system.chip,S.system.memory,S.system.load,S.system.disk,S.system.update,S.system.app,S.settings,S.ecoflow,S.internet,S.starlink,S.weather,S.wifi,S.thermostat,S.arlo,S.system.network,S.tabs,S.names,S.boot,S.beta,S.screen?.level]);if(key==shown)return;shown=key;const flip=widgets!=(S.settings.layout=="widgets");if(flip){widgets=!widgets;tab=widgets?"home":S.tabs.find(shows)||"pis";try{localStorage.layout=widgets?"widgets":"tabs"}catch{}}const kids=everyone();let u=unit("F");
  for(const p of S.pis){if(!p.state){kids.push(el("div",{className:"pi"},el("h2",{textContent:p.name}),el("span",{className:"hot",textContent:p.error})));continue}
   u=unit(p.state.unit);kids.push(health(p.id,p.name,p.state.system,u));if(p.state.devices.length)kids.push(el("div",{className:"grid"},...p.state.devices.map(d=>tile(p,d,u))))}
  if(!S.pis.length)kids.push(el("p",{style:"margin:16px 4px",textContent:"No Pis yet. Tap Settings to add one."}));
