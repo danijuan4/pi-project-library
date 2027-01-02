@@ -58,6 +58,22 @@
   "warn": ""
  },
  {
+  "id": "command-center-beta",
+  "name": "Command center beta",
+  "version": "1.0",
+  "group": "Pins and sensors",
+  "what": "A new look for the Command center, to try next to the regular one. Home shows one large card that you choose, and every page is one tap away: power, climate, network, your Pis and cameras. It reads the regular Command center on the same Pi, so there is nothing to sign in to again, and that version stays as it is. Charts, calendars and most settings are still in the regular version.",
+  "need": "The regular Command center on the same Pi",
+  "time": "About 5 minutes",
+  "after": "Open the address it prints, which ends in 8082, and accept its certificate the first time. Sign in with the same name and password as for the regular version.",
+  "installed": "/opt/pi-library/command-center-beta.py",
+  "ask": [],
+  "wires": [],
+  "parts": "",
+  "note": "Removing it leaves the regular Command center, its settings and its history alone.",
+  "warn": ""
+ },
+ {
   "id": "cooling-fan",
   "name": "Cooling fan",
   "version": "1.1",
